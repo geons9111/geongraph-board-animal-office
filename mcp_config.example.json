@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "geongraph-board": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/server/index.mjs"],
+      "env": {
+        "HARNESS_TASK_ROOT": "\\\\wsl.localhost\\Ubuntu-24.04\\home\\<user>\\workspace\\<project>\\ai-harness",
+        "HARNESS_WINDOWS_ROOT": "C:\\workspace\\Ai-HarnessLoop-geonGraph",
+        "HARNESS_PRODUCT_ROOT": "\\\\wsl.localhost\\Ubuntu-24.04\\home\\<user>\\workspace\\<project>",
+        "HARNESS_SOL_ROOT": "C:\\workspace\\Ai-HarnessLoop-geonGraph\\sol",
+        "HARNESS_FALLBACK_ROOT": "<HOME>\\.gemini\\antigravity\\brain\\<session-id>\\scratch\\demo_task",
+        "HARNESS_FIXTURE_ROOT": "\\\\wsl.localhost\\Ubuntu-24.04\\home\\<user>\\workspace\\<project>\\ai-harness\\tests\\fixtures\\pos_01_complete",
+        "HARNESS_BRAIN_ROOT": "<HOME>\\.gemini\\antigravity\\brain",
+        "HARNESS_WINDOWS_CONFIG_DIR": "<HOME>\\.config\\ai-harness",
+        "HARNESS_WSL_CONFIG_DIR": "\\\\wsl.localhost\\Ubuntu-24.04\\home\\<user>\\.config\\ai-harness"
+      }
+    }
+  }
+}

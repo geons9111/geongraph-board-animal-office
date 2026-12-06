@@ -1,0 +1,7 @@
+node_modules/
+mcp_config.json
+*.log
+.env
+.env.*
+.DS_Store
+Thumbs.db
