@@ -240,24 +240,19 @@ function markerMeta(marker: string): { cls: string; label: string; color: string
 }
 
 /**
- * Global Quest / Work Queue Bar right below top_mandatory.
+ * Inline compact Quest Queue pills + Live/Poll controls for the unified 1-row toolbar,
+ * plus an optional expandable Quest Drawer rendered only when a bucket is clicked.
  */
-export function renderWorkQueueBar(params: {
-  availableTasks: AvailableTaskItem[];
+export function renderWorkQueueInlineControls(params: {
   workQueue?: WorkQueue;
   ui: VillageUiState;
   autoPoll: boolean;
   pollIntervalSec: number;
 }): string {
-  const { availableTasks, workQueue, ui, autoPoll, pollIntervalSec } = params;
+  const { workQueue, ui, autoPoll, pollIntervalSec } = params;
   const counts = ui.liveOnly
     ? workQueue?.live_counts || { needs_review: 0, in_progress: 0, closed: 0, total: 0 }
     : workQueue?.all_counts || { needs_review: 0, in_progress: 0, closed: 0, total: 0 };
-
-  const visibleTasks = ui.liveOnly
-    ? availableTasks.filter((t) => t.is_live !== false)
-    : availableTasks;
-  const extItems = workQueue?.external_review_items || [];
 
   const qBtn = (
     bucket: "needs_review" | "in_progress" | "closed",
@@ -281,101 +276,121 @@ export function renderWorkQueueBar(params: {
     `;
   };
 
-  let drawerHtml = "";
-  if (ui.queueDrawerBucket) {
-    const bucket = ui.queueDrawerBucket;
-    const matchedTasks = visibleTasks.filter((t) => (t.work_bucket || "in_progress") === bucket);
-    const matchedExt = bucket === "needs_review" ? extItems.filter((e) => e.bucket === "needs_review") : [];
-    const titleMap = {
-      needs_review: "? 확인 필요 퀘스트 (PM 확인 · Gate 3 · 외부 리뷰)",
-      in_progress: "⚔ 진행 중 퀘스트 (실행 · 폴링 중)",
-      closed: "✔ 종료된 퀘스트 (completed / aborted / failed)",
-    };
+  return `
+    <div class="row compact-wq-group">
+      ${qBtn("needs_review", "?", "확인 필요", counts.needs_review, "qpill-warn")}
+      ${qBtn("in_progress", "⚔", "진행 중", counts.in_progress, "qpill-info")}
+      ${qBtn("closed", "✔", "종료", counts.closed, "qpill-ok")}
+      <button class="btn btn-xs ${ui.liveOnly ? "btn-active" : ""}" id="gg-live-toggle" title="Demo/Fixture 훈련장 표시 여부 전환">
+        ${ui.liveOnly ? "Live 전용" : "+훈련장"}
+      </button>
+      <button class="btn btn-xs ${autoPoll ? "btn-success" : ""}" id="gg-wq-poll-btn" title="백그라운드 탭에서는 자동 일시정지">
+        <span class="live-dot ${autoPoll ? "on" : ""}"></span>
+        실시간 ${pollIntervalSec}초: ${autoPoll ? "ON" : "OFF"}
+      </button>
+    </div>
+  `;
+}
 
-    const taskCards = matchedTasks
-      .map((t) => {
-        const reasons = (t.review_reasons || [])
-          .map((r) => `<span class="badge badge-warn">${esc(r)}</span>`)
-          .join("");
-        const g3 = t.gate3_latest && t.gate3_latest !== "none"
-          ? `<span class="badge ${t.gate3_latest === "pass" ? "badge-ok" : "badge-err"}">Gate3:${esc(t.gate3_latest)}</span>`
-          : "";
-        return `
-          <div class="qdrawer-item">
-            <div class="row-between">
-              <div class="row">
-                <strong class="mono">${esc(t.task_id)}</strong>
-                <span class="chip tiny">${esc(t.origin_label || t.source)}</span>
-                <span class="badge">${esc(t.task_status)}</span>
-                ${g3}
-              </div>
-              <div class="row">
-                <button class="btn btn-xs" data-focus-house="${esc(t.house_id || "wsl2-house")}">마을 포커스</button>
-                <button
-                  class="btn btn-xs btn-primary"
-                  data-open-task-board="${esc(t.task_root)}:::${esc(t.task_id)}"
-                >상세 보드</button>
-              </div>
+export function renderWorkQueueDrawer(params: {
+  availableTasks: AvailableTaskItem[];
+  workQueue?: WorkQueue;
+  ui: VillageUiState;
+}): string {
+  const { availableTasks, workQueue, ui } = params;
+  if (!ui.queueDrawerBucket) return "";
+
+  const visibleTasks = ui.liveOnly
+    ? availableTasks.filter((t) => t.is_live !== false)
+    : availableTasks;
+  const extItems = workQueue?.external_review_items || [];
+  const bucket = ui.queueDrawerBucket;
+  const matchedTasks = visibleTasks.filter((t) => (t.work_bucket || "in_progress") === bucket);
+  const matchedExt = bucket === "needs_review" ? extItems.filter((e) => e.bucket === "needs_review") : [];
+  const titleMap = {
+    needs_review: "? 확인 필요 퀘스트 (PM 확인 · Gate 3 · 외부 리뷰)",
+    in_progress: "⚔ 진행 중 퀘스트 (실행 · 폴링 중)",
+    closed: "✔ 종료된 퀘스트 (completed / aborted / failed)",
+  };
+
+  const taskCards = matchedTasks
+    .map((t) => {
+      const reasons = (t.review_reasons || [])
+        .map((r) => `<span class="badge badge-warn">${esc(r)}</span>`)
+        .join("");
+      const g3 = t.gate3_latest && t.gate3_latest !== "none"
+        ? `<span class="badge ${t.gate3_latest === "pass" ? "badge-ok" : "badge-err"}">Gate3:${esc(t.gate3_latest)}</span>`
+        : "";
+      return `
+        <div class="qdrawer-item">
+          <div class="row-between">
+            <div class="row">
+              <strong class="mono">${esc(t.task_id)}</strong>
+              <span class="chip tiny">${esc(t.origin_label || t.source)}</span>
+              <span class="badge">${esc(t.task_status)}</span>
+              ${g3}
             </div>
-            <div class="tiny muted">${esc(t.objective || t.purpose || "-")}</div>
-            ${reasons ? `<div class="row">${reasons}</div>` : ""}
-          </div>
-        `;
-      })
-      .join("");
-
-    const extCards = matchedExt
-      .map(
-        (ex) => `
-          <div class="qdrawer-item qdrawer-ext">
-            <div class="row-between">
-              <div class="row">
-                <span class="badge badge-info">Sol / 외부 확인</span>
-                <strong>${esc(ex.title)}</strong>
-              </div>
-              <div class="row">
-                <button class="btn btn-xs" data-focus-house="${esc(ex.house_id)}">Sol 길드 포커스</button>
-                <button class="btn btn-xs btn-primary" data-preview-file="${esc(ex.file_path)}">문서 미리보기</button>
-              </div>
+            <div class="row">
+              <button class="btn btn-xs" data-focus-house="${esc(t.house_id || "wsl2-house")}">마을 포커스</button>
+              <button
+                class="btn btn-xs btn-primary"
+                data-open-task-board="${esc(t.task_root)}:::${esc(t.task_id)}"
+              >상세 보드</button>
             </div>
-            <div class="tiny muted">${esc(ex.summary)}</div>
-            <div class="row">${ex.badges.map((b) => `<span class="chip tiny">${esc(b)}</span>`).join("")}</div>
           </div>
-        `
-      )
-      .join("");
-
-    drawerHtml = `
-      <div class="qdrawer">
-        <div class="row-between">
-          <strong class="tiny">${esc(titleMap[bucket])} (${matchedTasks.length + matchedExt.length}건)</strong>
-          <button class="btn btn-xs" data-close-qdrawer="1">닫기 ✕</button>
+          <div class="tiny muted">${esc(t.objective || t.purpose || "-")}</div>
+          ${reasons ? `<div class="row">${reasons}</div>` : ""}
         </div>
-        ${taskCards || extCards ? `<div class="qdrawer-list">${taskCards}${extCards}</div>` : `<div class="tiny muted">해당 분류의 항목이 없습니다.</div>`}
-      </div>
-    `;
-  }
+      `;
+    })
+    .join("");
+
+  const extCards = matchedExt
+    .map(
+      (ex) => `
+        <div class="qdrawer-item qdrawer-ext">
+          <div class="row-between">
+            <div class="row">
+              <span class="badge badge-info">Sol / 외부 확인</span>
+              <strong>${esc(ex.title)}</strong>
+            </div>
+            <div class="row">
+              <button class="btn btn-xs" data-focus-house="${esc(ex.house_id)}">Sol 길드 포커스</button>
+              <button class="btn btn-xs btn-primary" data-preview-file="${esc(ex.file_path)}">문서 미리보기</button>
+            </div>
+          </div>
+          <div class="tiny muted">${esc(ex.summary)}</div>
+          <div class="row">${ex.badges.map((b) => `<span class="chip tiny">${esc(b)}</span>`).join("")}</div>
+        </div>
+      `
+    )
+    .join("");
 
   return `
-    <section class="work-queue-bar" aria-label="글로벌 퀘스트 작업 큐">
+    <div class="qdrawer">
       <div class="row-between">
-        <div class="row">
-          <span class="wq-label">퀘스트 큐</span>
-          ${qBtn("needs_review", "?", "확인 필요", counts.needs_review, "qpill-warn")}
-          ${qBtn("in_progress", "⚔", "진행 중", counts.in_progress, "qpill-info")}
-          ${qBtn("closed", "✔", "종료", counts.closed, "qpill-ok")}
-        </div>
-        <div class="row">
-          <button class="btn btn-xs ${ui.liveOnly ? "btn-active" : ""}" id="gg-live-toggle" title="Demo/Fixture 훈련장 표시 여부 전환">
-            ${ui.liveOnly ? "Live 전용" : "Live + 훈련장"}
-          </button>
-          <button class="btn btn-xs ${autoPoll ? "btn-success" : ""}" id="gg-wq-poll-btn" title="백그라운드 탭에서는 자동 일시정지">
-            <span class="live-dot ${autoPoll ? "on" : ""}"></span>
-            실시간 ${pollIntervalSec}초: ${autoPoll ? "ON" : "OFF"}
-          </button>
-        </div>
+        <strong class="tiny">${esc(titleMap[bucket])} (${matchedTasks.length + matchedExt.length}건)</strong>
+        <button class="btn btn-xs" data-close-qdrawer="1">닫기 ✕</button>
       </div>
-      ${drawerHtml}
+      ${taskCards || extCards ? `<div class="qdrawer-list">${taskCards}${extCards}</div>` : `<div class="tiny muted">해당 분류의 항목이 없습니다.</div>`}
+    </div>
+  `;
+}
+
+/**
+ * Legacy wrapper preserved for compatibility.
+ */
+export function renderWorkQueueBar(params: {
+  availableTasks: AvailableTaskItem[];
+  workQueue?: WorkQueue;
+  ui: VillageUiState;
+  autoPoll: boolean;
+  pollIntervalSec: number;
+}): string {
+  return `
+    <section class="work-queue-bar" aria-label="글로벌 퀘스트 작업 큐">
+      ${renderWorkQueueInlineControls(params)}
+      ${renderWorkQueueDrawer(params)}
     </section>
   `;
 }
@@ -488,78 +503,95 @@ function renderPixelBuildingGroup(houseId: string, roofColor: string, themeColor
   }
 }
 
+/**
+ * Wide 1280x550 coordinates so all 6 team houses, enlarged buildings,
+ * signboards (15-16px), speech strips (12px), and channel pills (12.5px)
+ * spread generously across the full width with zero overlap.
+ */
+const WIDE_HOUSE_POS: Record<string, { x: number; y: number }> = {
+  "pm-hall": { x: 640, y: 102 },
+  "pmo-tower": { x: 640, y: 286 },
+  "wsl2-house": { x: 215, y: 286 },
+  "windows-house": { x: 1065, y: 286 },
+  "sol-guild": { x: 640, y: 462 },
+  "training-hut": { x: 1075, y: 466 },
+};
+
+function getWidePos(house: VillageHouse): { x: number; y: number } {
+  return WIDE_HOUSE_POS[house.id] || house.pos;
+}
+
 function getLinkPathDef(
   link: VillageLink,
   housesById: Map<string, VillageHouse>
 ): { d: string; labelX: number; labelY: number } | null {
-  const from = housesById.get(link.from_house);
-  const to = housesById.get(link.to_house);
-  if (!from || !to) return null;
+  const fromH = housesById.get(link.from_house);
+  const toH = housesById.get(link.to_house);
+  if (!fromH || !toH) return null;
+  const from = getWidePos(fromH);
+  const to = getWidePos(toH);
 
   if (link.id === "pm-to-subagents") {
-    const x = from.pos.x;
-    const y = from.pos.y - 38;
     return {
-      d: `M ${x + 56} ${y + 34} C ${x + 150} ${y - 28}, ${x + 150} ${y + 62}, ${x + 58} ${y + 58}`,
-      labelX: x + 156,
-      labelY: y + 20,
+      d: `M ${from.x + 74} ${from.y - 16} C ${from.x + 210} ${from.y - 76}, ${from.x + 210} ${from.y + 42}, ${from.x + 76} ${from.y + 22}`,
+      labelX: from.x + 238,
+      labelY: from.y - 12,
     };
   }
   if (link.id === "pm-to-pmo") {
     return {
-      d: `M ${from.pos.x} ${from.pos.y + 34} L ${to.pos.x} ${to.pos.y - 54}`,
-      labelX: from.pos.x + 76,
-      labelY: (from.pos.y + to.pos.y) / 2 - 4,
+      d: `M ${from.x} ${from.y + 76} L ${to.x} ${to.y - 82}`,
+      labelX: from.x + 128,
+      labelY: (from.y + to.y) / 2 - 2,
     };
   }
   if (link.id === "pmo-to-wsl2") {
     return {
-      d: `M ${from.pos.x - 36} ${from.pos.y} L ${to.pos.x + 50} ${to.pos.y}`,
-      labelX: (from.pos.x + to.pos.x) / 2 + 4,
-      labelY: from.pos.y - 16,
+      d: `M ${from.x - 54} ${from.y} L ${to.x + 70} ${to.y}`,
+      labelX: (from.x + to.x) / 2 + 8,
+      labelY: from.y - 24,
     };
   }
   if (link.id === "pmo-to-windows") {
     return {
-      d: `M ${from.pos.x + 36} ${from.pos.y} L ${to.pos.x - 50} ${to.pos.y}`,
-      labelX: (from.pos.x + to.pos.x) / 2 - 4,
-      labelY: from.pos.y - 16,
+      d: `M ${from.x + 54} ${from.y} L ${to.x - 70} ${to.y}`,
+      labelX: (from.x + to.x) / 2 - 8,
+      labelY: from.y - 24,
     };
   }
   if (link.id === "wsl2-to-sol") {
     return {
-      d: `M ${from.pos.x + 12} ${from.pos.y + 42} Q ${from.pos.x + 40} ${to.pos.y - 10}, ${to.pos.x - 52} ${to.pos.y - 4}`,
-      labelX: (from.pos.x + to.pos.x) / 2 - 36,
-      labelY: (from.pos.y + to.pos.y) / 2 + 24,
+      d: `M ${from.x + 16} ${from.y + 72} Q ${from.x + 68} ${to.y - 8}, ${to.x - 78} ${to.y - 4}`,
+      labelX: 374,
+      labelY: 438,
     };
   }
   if (link.id === "windows-to-sol") {
     return {
-      d: `M ${from.pos.x - 16} ${from.pos.y + 42} Q ${from.pos.x - 50} ${to.pos.y - 24}, ${to.pos.x + 52} ${to.pos.y - 8}`,
-      labelX: (from.pos.x + to.pos.x) / 2 + 24,
-      labelY: (from.pos.y + to.pos.y) / 2 + 12,
+      d: `M ${from.x - 24} ${from.y + 72} Q ${from.x - 86} ${to.y - 34}, ${to.x + 78} ${to.y - 8}`,
+      labelX: 882,
+      labelY: 416,
     };
   }
   if (link.id === "sol-to-pm") {
-    // Graceful outer west-south-north return arc representing Sol verdict back to PM Citadel
     return {
-      d: `M ${from.pos.x - 46} ${from.pos.y + 12} C 56 490, 44 108, ${to.pos.x - 54} ${to.pos.y - 4}`,
-      labelX: 108,
-      labelY: 118,
+      d: `M ${from.x - 78} ${from.y + 18} C 56 502, 48 106, ${to.x - 78} ${to.y - 4}`,
+      labelX: 196,
+      labelY: 112,
     };
   }
   if (link.id === "forbidden-pm-direct") {
     return {
-      d: `M ${from.pos.x - 44} ${from.pos.y + 18} L ${to.pos.x + 26} ${to.pos.y - 38}`,
-      labelX: (from.pos.x + to.pos.x) / 2 - 8,
-      labelY: (from.pos.y + to.pos.y) / 2 - 6,
+      d: `M ${from.x - 68} ${from.y + 22} L ${to.x + 50} ${to.y - 68}`,
+      labelX: 438,
+      labelY: 170,
     };
   }
 
   return {
-    d: `M ${from.pos.x} ${from.pos.y} L ${to.pos.x} ${to.pos.y}`,
-    labelX: (from.pos.x + to.pos.x) / 2,
-    labelY: (from.pos.y + to.pos.y) / 2,
+    d: `M ${from.x} ${from.y} L ${to.x} ${to.y}`,
+    labelX: (from.x + to.x) / 2,
+    labelY: (from.y + to.y) / 2,
   };
 }
 
@@ -579,15 +611,15 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
     return true;
   });
 
-  // Pixel trees decoration
+  // Pixel trees decoration distributed nicely around the wide 1280x550 map
   const trees = [
-    [68, 48], [116, 42], [790, 56], [838, 86], [848, 212],
-    [52, 378], [84, 488], [268, 514], [612, 518],
+    [92, 62], [156, 48], [330, 56], [964, 52], [1160, 62], [1222, 114],
+    [1224, 232], [58, 376], [96, 480], [344, 514], [898, 512], [1226, 390],
   ];
   const treesSvg = trees
     .map(
       ([tx, ty]) => `
-      <g transform="translate(${tx},${ty})" shape-rendering="crispEdges" opacity="0.85">
+      <g transform="translate(${tx},${ty}) scale(1.25)" shape-rendering="crispEdges" opacity="0.88">
         <rect x="-3" y="4" width="6" height="10" fill="#5c3a21" />
         <rect x="-10" y="-8" width="20" height="14" fill="#1b4332" />
         <rect x="-6" y="-14" width="12" height="8" fill="#2d6a4f" />
@@ -597,17 +629,17 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
     )
     .join("");
 
-  // Lanterns around central PMO plaza
+  // Warm torch lanterns around central PMO cobblestone plaza
   const lanterns = [
-    [388, 218], [512, 218], [388, 332], [512, 332],
+    [540, 212], [740, 212], [540, 358], [740, 358],
   ];
   const lanternsSvg = lanterns
     .map(
       ([lx, ly]) => `
-      <g transform="translate(${lx},${ly})">
-        <circle cx="0" cy="-6" r="14" fill="url(#gg-torch-glow)" />
-        <rect x="-2" y="-6" width="4" height="12" fill="#475569" shape-rendering="crispEdges" />
-        <rect x="-3" y="-10" width="6" height="5" fill="#fbbf24" shape-rendering="crispEdges" />
+      <g transform="translate(${lx},${ly}) scale(1.2)">
+        <circle cx="0" cy="-6" r="18" fill="url(#gg-torch-glow)" />
+        <rect x="-2" y="-6" width="4" height="14" fill="#475569" shape-rendering="crispEdges" />
+        <rect x="-3" y="-11" width="6" height="6" fill="#fbbf24" shape-rendering="crispEdges" />
       </g>
     `
     )
@@ -629,14 +661,14 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
           : isConnectedToHouse
             ? "#7dd3fc"
             : "#64748b";
-      const strokeWidth = isSelected ? 4 : isConnectedToHouse ? 3 : 2.2;
-      const dash = isForbidden ? "7 5" : lnk.active_recently ? "6 4" : "4 5";
+      const strokeWidth = isSelected ? 4.8 : isConnectedToHouse ? 3.8 : 2.8;
+      const dash = isForbidden ? "9 6" : lnk.active_recently ? "8 5" : "5 6";
       const pathId = `gg-link-path-${lnk.id}`;
 
       const courierDot =
         !isForbidden && lnk.active_recently
           ? `
-            <rect width="7" height="7" x="-3.5" y="-3.5" fill="${isSelected ? "#ffd166" : "#58f287"}" stroke="#0b1220" stroke-width="1" shape-rendering="crispEdges">
+            <rect width="10" height="10" x="-5" y="-5" fill="${isSelected ? "#ffd166" : "#58f287"}" stroke="#0b1220" stroke-width="1.5" shape-rendering="crispEdges">
               <animateMotion dur="${isSelected ? "2.6s" : "4.2s"}" repeatCount="indefinite" path="${def.d}" />
             </rect>
           `
@@ -644,19 +676,19 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
 
       const forbiddenCross = isForbidden
         ? `
-          <g transform="translate(${def.labelX}, ${def.labelY - 16})">
-            <rect x="-11" y="-11" width="22" height="22" rx="2" fill="#7f1d1d" stroke="#f85149" stroke-width="2" />
-            <text x="0" y="5" text-anchor="middle" fill="#fecaca" font-size="14" font-weight="800">✕</text>
+          <g transform="translate(${def.labelX}, ${def.labelY - 22})">
+            <rect x="-13" y="-13" width="26" height="26" rx="3" fill="#7f1d1d" stroke="#f85149" stroke-width="2.2" />
+            <text x="0" y="6" text-anchor="middle" fill="#fecaca" font-size="16" font-weight="900">✕</text>
           </g>
         `
         : "";
 
       const lblText = lnk.recent_count > 0 ? `${lnk.channel} (${lnk.recent_count})` : lnk.channel;
-      const pillW = Math.min(186, Math.max(88, lblText.length * 6.5 + 16));
+      const pillW = Math.min(248, Math.max(122, lblText.length * 8.6 + 24));
 
       return `
         <g class="rpg-link ${isSelected ? "selected" : ""}" data-village-link="${esc(lnk.id)}" style="cursor:pointer;">
-          <path d="${def.d}" fill="none" stroke="transparent" stroke-width="18" />
+          <path d="${def.d}" fill="none" stroke="transparent" stroke-width="22" />
           <path
             id="${esc(pathId)}"
             d="${def.d}"
@@ -672,15 +704,15 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
           <g transform="translate(${def.labelX}, ${def.labelY})">
             <rect
               x="${-pillW / 2}"
-              y="-10"
+              y="-13"
               width="${pillW}"
-              height="20"
-              rx="3"
-              fill="${isForbidden ? "#3b0d0d" : isSelected ? "#1e293b" : "#0f172a"}"
-              stroke="${isForbidden ? "#f85149" : isSelected ? "#ffd166" : "#334155"}"
-              stroke-width="${isSelected ? "2" : "1.2"}"
+              height="26"
+              rx="5"
+              fill="${isForbidden ? "#3b0d0d" : isSelected ? "#1e293b" : "#0b1220"}"
+              stroke="${isForbidden ? "#f85149" : isSelected ? "#ffd166" : "#475569"}"
+              stroke-width="${isSelected ? "2.4" : "1.6"}"
             />
-            <text x="0" y="3.5" text-anchor="middle" fill="${isForbidden ? "#fca5a5" : isSelected ? "#fde68a" : "#cbd5e1"}" font-size="9.5" font-weight="700" font-family="ui-monospace, monospace">
+            <text x="0" y="4.5" text-anchor="middle" fill="${isForbidden ? "#fecaca" : isSelected ? "#fef08a" : "#e2e8f0"}" font-size="12.5" font-weight="800" font-family="ui-monospace, monospace">
               ${esc(lblText)}
             </text>
           </g>
@@ -691,51 +723,50 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
 
   const housesSvg = visibleHouses
     .map((h) => {
+      const pos = getWidePos(h);
       const isSelected = !ui.selectedLinkId && ui.selectedHouseId === h.id;
       const qm = markerMeta(h.quest_marker);
       const topUnit = h.units[0];
-      const speechPreview = topUnit?.speech
-        ? topUnit.speech.length > 26
-          ? `${topUnit.speech.slice(0, 25)}…`
-          : topUnit.speech
-        : "";
+      const rawSpeech = topUnit?.speech || h.status_summary;
+      const speechPreview = rawSpeech.length > 26 ? `${rawSpeech.slice(0, 25)}…` : rawSpeech;
       const miniSprites = h.units
-        .slice(0, 4)
+        .slice(0, 5)
         .map((u, idx) => {
-          const offset = (idx - Math.min(3, h.units.length - 1) / 2) * 20;
+          const offset = (idx - Math.min(4, h.units.length - 1) / 2) * 26;
           return `
-            <g transform="translate(${offset - 9}, 30)">
-              ${renderPixelUnitSvg(u.sprite, 18)}
-              ${u.active ? `<circle cx="15" cy="3" r="3" fill="#46d160" stroke="#0b1220" stroke-width="1" />` : ""}
+            <g transform="translate(${offset - 11}, 36)">
+              ${renderPixelUnitSvg(u.sprite, 22)}
+              ${u.active ? `<circle cx="19" cy="4" r="3.5" fill="#46d160" stroke="#0b1220" stroke-width="1.2" />` : ""}
             </g>
           `;
         })
         .join("");
 
       const badgeText = `${h.name}`;
-      const plateW = Math.max(116, badgeText.length * 9.5 + 22);
+      const plateW = Math.max(162, badgeText.length * 13 + 30);
+      const speechW = Math.min(238, Math.max(164, speechPreview.length * 8.4 + 22));
 
       return `
         <g
           class="rpg-house ${isSelected ? "selected" : ""} ${h.is_live ? "" : "non-live"}"
-          transform="translate(${h.pos.x}, ${h.pos.y})"
+          transform="translate(${pos.x}, ${pos.y})"
           data-village-house="${esc(h.id)}"
           style="cursor:pointer;"
         >
           <!-- Ground shadow / selection pad -->
           <ellipse
             cx="0"
-            cy="34"
-            rx="62"
-            ry="20"
-            fill="${isSelected ? "rgba(245, 197, 66, 0.22)" : "rgba(0, 0, 0, 0.38)"}"
+            cy="42"
+            rx="84"
+            ry="24"
+            fill="${isSelected ? "rgba(245, 197, 66, 0.24)" : "rgba(0, 0, 0, 0.42)"}"
             stroke="${isSelected ? "#f5c542" : "none"}"
-            stroke-width="${isSelected ? "2.5" : "0"}"
-            stroke-dasharray="${isSelected ? "6 3" : ""}"
+            stroke-width="${isSelected ? "3" : "0"}"
+            stroke-dasharray="${isSelected ? "8 4" : ""}"
           />
 
-          <!-- Building Pixel Art -->
-          <g shape-rendering="crispEdges">
+          <!-- Enlarged 1.38x Building Pixel Art -->
+          <g transform="scale(1.38)" shape-rendering="crispEdges">
             ${renderPixelBuildingGroup(h.id, h.roof_color, h.theme_color)}
           </g>
 
@@ -743,27 +774,27 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
           ${
             h.quest_marker && h.quest_marker !== "·"
               ? `
-                <g class="rpg-qmarker ${qm.cls}" transform="translate(46, -46)">
-                  <rect x="-12" y="-12" width="24" height="24" rx="4" fill="${qm.bg}" stroke="#0b1220" stroke-width="2" shape-rendering="crispEdges" />
-                  <text x="0" y="5" text-anchor="middle" fill="${qm.color}" font-size="14" font-weight="900">${esc(h.quest_marker)}</text>
+                <g class="rpg-qmarker ${qm.cls}" transform="translate(66, -56)">
+                  <rect x="-15" y="-15" width="30" height="30" rx="5" fill="${qm.bg}" stroke="#0b1220" stroke-width="2.5" shape-rendering="crispEdges" />
+                  <text x="0" y="6.5" text-anchor="middle" fill="${qm.color}" font-size="18" font-weight="900">${esc(h.quest_marker)}</text>
                 </g>
               `
               : ""
           }
 
-          <!-- House Name Signboard -->
-          <g transform="translate(0, -64)">
+          <!-- Enlarged House Name Signboard -->
+          <g transform="translate(0, -76)">
             <rect
               x="${-plateW / 2}"
-              y="-11"
+              y="-14"
               width="${plateW}"
-              height="22"
-              rx="3"
-              fill="${isSelected ? "#1e1b0f" : "#0f172a"}"
+              height="28"
+              rx="5"
+              fill="${isSelected ? "#261f0d" : "#0b1220"}"
               stroke="${isSelected ? "#f5c542" : h.theme_color}"
-              stroke-width="${isSelected ? "2.2" : "1.6"}"
+              stroke-width="${isSelected ? "2.8" : "2"}"
             />
-            <text x="0" y="4" text-anchor="middle" fill="#f8fafc" font-size="11" font-weight="800">
+            <text x="0" y="5.5" text-anchor="middle" fill="#f8fafc" font-size="15.5" font-weight="800">
               ${esc(badgeText)}
             </text>
           </g>
@@ -771,11 +802,11 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
           <!-- Resident Pixel Characters in front yard -->
           ${miniSprites}
 
-          <!-- Unit count & speech bubble strip -->
-          <g transform="translate(0, 62)">
-            <rect x="-66" y="-10" width="132" height="19" rx="3" fill="rgba(15, 23, 42, 0.92)" stroke="#334155" stroke-width="1" />
-            <text x="0" y="3" text-anchor="middle" fill="#e2e8f0" font-size="9" font-family="ui-monospace, monospace">
-              ${esc(speechPreview || h.status_summary.slice(0, 26))}
+          <!-- Readable Speech / Status Strip -->
+          <g transform="translate(0, 72)">
+            <rect x="${-speechW / 2}" y="-12" width="${speechW}" height="24" rx="4" fill="rgba(11, 18, 32, 0.94)" stroke="#475569" stroke-width="1.3" />
+            <text x="0" y="4" text-anchor="middle" fill="#f1f5f9" font-size="12" font-weight="600" font-family="ui-monospace, monospace">
+              ${esc(speechPreview)}
             </text>
           </g>
         </g>
@@ -788,7 +819,7 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
       <div class="village-toolbar">
         <div class="row">
           <span class="rpg-title-chip">🏘 geonGraph VILLAGE</span>
-          <span class="tiny muted">하우스 클릭 → 디렉토리·팀원 · 연결선 클릭 → 프로토콜·대화</span>
+          <span class="tiny muted">하우스 클릭 → 아래 인스펙터에서 디렉토리·팀원 확인 · 연결선 클릭 → 팀 간 프로토콜·대화 필터</span>
         </div>
         <div class="row">
           <button class="btn btn-xs ${ui.showForbidden ? "btn-danger" : ""}" id="gg-toggle-forbidden">
@@ -799,63 +830,64 @@ function renderVillageMapSvg(village: VillageSnapshot, ui: VillageUiState): stri
 
       <svg
         class="village-svg"
-        viewBox="0 0 900 555"
+        viewBox="0 0 1280 550"
+        preserveAspectRatio="xMidYMid meet"
         role="img"
         aria-label="geonGraph RPG 마을 팀 토폴로지 맵"
       >
         <defs>
-          <pattern id="gg-grass-tile" width="24" height="24" patternUnits="userSpaceOnUse">
-            <rect width="24" height="24" fill="#13201b" />
-            <rect x="0" y="0" width="12" height="12" fill="#162620" />
-            <rect x="12" y="12" width="12" height="12" fill="#15241e" />
-            <rect x="4" y="16" width="2" height="2" fill="#1f3a2e" />
-            <rect x="18" y="6" width="2" height="2" fill="#1f3a2e" />
+          <pattern id="gg-grass-tile" width="28" height="28" patternUnits="userSpaceOnUse">
+            <rect width="28" height="28" fill="#13201b" />
+            <rect x="0" y="0" width="14" height="14" fill="#162620" />
+            <rect x="14" y="14" width="14" height="14" fill="#15241e" />
+            <rect x="5" y="19" width="3" height="3" fill="#1f3a2e" />
+            <rect x="20" y="7" width="3" height="3" fill="#1f3a2e" />
           </pattern>
           <radialGradient id="gg-torch-glow" cx="50%" cy="50%" r="50%">
-            <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.55" />
+            <stop offset="0%" stop-color="#fbbf24" stop-opacity="0.58" />
             <stop offset="100%" stop-color="#fbbf24" stop-opacity="0" />
           </radialGradient>
-          <marker id="gg-arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker id="gg-arr-cyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#7dd3fc" />
           </marker>
-          <marker id="gg-arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker id="gg-arr-gold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#ffd166" />
           </marker>
-          <marker id="gg-arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker id="gg-arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
             <path d="M 0 1 L 10 5 L 0 9 z" fill="#f85149" />
           </marker>
         </defs>
 
         <!-- Forest grass floor -->
-        <rect x="0" y="0" width="900" height="555" fill="url(#gg-grass-tile)" />
+        <rect x="0" y="0" width="1280" height="550" fill="url(#gg-grass-tile)" />
 
         <!-- Cobblestone central plaza around PMO Tower -->
-        <rect x="368" y="210" width="164" height="132" rx="12" fill="#242b36" stroke="#374151" stroke-width="2" />
-        <rect x="382" y="222" width="136" height="108" rx="8" fill="#2b3340" />
+        <rect x="524" y="204" width="232" height="164" rx="14" fill="#242b36" stroke="#374151" stroke-width="2.5" />
+        <rect x="542" y="218" width="196" height="136" rx="10" fill="#2b3340" />
 
-        <!-- Cobblestone village roads -->
-        <g stroke="#2c3542" stroke-width="22" stroke-linecap="square" opacity="0.85">
-          <line x1="450" y1="126" x2="450" y2="220" />
-          <line x1="210" y1="274" x2="375" y2="274" />
-          <line x1="525" y1="274" x2="690" y2="274" />
-          <line x1="450" y1="340" x2="450" y2="412" />
+        <!-- Wide cobblestone village roads -->
+        <g stroke="#2c3542" stroke-width="28" stroke-linecap="square" opacity="0.86">
+          <line x1="640" y1="150" x2="640" y2="210" />
+          <line x1="276" y1="286" x2="532" y2="286" />
+          <line x1="748" y1="286" x2="1004" y2="286" />
+          <line x1="640" y1="364" x2="640" y2="412" />
         </g>
 
         <!-- Village signpost -->
-        <g transform="translate(24, 18)" shape-rendering="crispEdges">
-          <rect x="0" y="0" width="174" height="26" fill="#2b1e12" stroke="#b08968" stroke-width="2" />
-          <text x="87" y="17" text-anchor="middle" fill="#fef3c7" font-size="11" font-weight="800" font-family="ui-monospace, monospace">
+        <g transform="translate(26, 18)" shape-rendering="crispEdges">
+          <rect x="0" y="0" width="236" height="32" fill="#2b1e12" stroke="#b08968" stroke-width="2.5" />
+          <text x="118" y="21" text-anchor="middle" fill="#fef3c7" font-size="14" font-weight="800" font-family="ui-monospace, monospace">
             geonGraph VILLAGE
           </text>
         </g>
 
         <!-- Legend box bottom-left -->
-        <g transform="translate(18, 518)" font-family="ui-monospace, monospace" font-size="10">
-          <rect x="0" y="0" width="286" height="26" rx="4" fill="rgba(15, 23, 42, 0.88)" stroke="#334155" stroke-width="1.2" />
-          <text x="10" y="17" fill="#f5c542" font-weight="800">? 확인필요</text>
-          <text x="84" y="17" fill="#4cc9f0" font-weight="800">⚔ 진행중</text>
-          <text x="150" y="17" fill="#f85149" font-weight="800">! 경고</text>
-          <text x="206" y="17" fill="#46d160" font-weight="800">✔ 종료</text>
+        <g transform="translate(22, 506)" font-family="ui-monospace, monospace" font-size="12.5">
+          <rect x="0" y="0" width="376" height="32" rx="5" fill="rgba(11, 18, 32, 0.9)" stroke="#475569" stroke-width="1.5" />
+          <text x="14" y="21" fill="#f5c542" font-weight="800">? 확인필요</text>
+          <text x="112" y="21" fill="#4cc9f0" font-weight="800">⚔ 진행중</text>
+          <text x="198" y="21" fill="#f85149" font-weight="800">! 경고</text>
+          <text x="272" y="21" fill="#46d160" font-weight="800">✔ 종료</text>
         </g>
 
         ${treesSvg}
@@ -1247,11 +1279,11 @@ export function renderVillageSection(village: VillageSnapshot | undefined, ui: V
 
   return `
     <section class="village-root" data-sec="village" aria-label="geonGraph RPG 마을 뷰">
-      <div class="village-main-grid">
-        ${renderVillageMapSvg(village, ui)}
+      ${renderVillageMapSvg(village, ui)}
+      <div class="village-bottom-grid">
+        ${renderVillageDialogueBox(village, ui)}
         ${renderVillageInspector(village, ui)}
       </div>
-      ${renderVillageDialogueBox(village, ui)}
     </section>
   `;
 }

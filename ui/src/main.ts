@@ -9,7 +9,8 @@ import { z } from "zod/v4";
 import {
   createInitialVillageUiState,
   renderVillageSection,
-  renderWorkQueueBar,
+  renderWorkQueueDrawer,
+  renderWorkQueueInlineControls,
   type AvailableTaskItem,
   type VillageFilePreview,
   type VillageSnapshot,
@@ -1514,60 +1515,65 @@ function render(): void {
   const showIntervene = state.activeTab === "all" || state.activeTab === "intervene";
   const webBridgeBadge =
     state.transportMode === "web-bridge"
-      ? `<span class="badge badge-ok" title="127.0.0.1 로컬 HTTP 브리지 (AI 크레딧 소모 0)">WEB BRIDGE (크레딧 0 · 로컬 실시간)</span>`
+      ? `<span class="badge badge-ok" title="127.0.0.1 로컬 HTTP 브리지 (AI 크레딧 소모 0)">WEB BRIDGE · 크레딧 0</span>`
       : "";
+
+  const nonVillageTaskRow = !showVillage
+    ? `
+      <div class="row-between compact-subrow">
+        <div class="row">
+          <span class="${origin.cls}" title="task_root: ${esc(snap.task_root || "-")}">
+            <span class="dot" aria-hidden="true"></span>
+            ${esc(origin.label)}
+          </span>
+          ${snap.task_id ? `<span class="chip mono">${esc(snap.task_id)}</span>` : ""}
+          ${snap.task_id ? statusBadge(st.task_status) : ""}
+          ${snap.task_id ? `<span class="mono tiny muted">req v${esc(st.request_version ?? 1)}</span>` : ""}
+        </div>
+        <div class="mono tiny muted">갱신: ${esc(snap.generated_at)}</div>
+      </div>
+    `
+    : "";
 
   root.innerHTML = `
     <div class="shell">
       ${renderTopMandatoryBanner(snap)}
-      ${renderWorkQueueBar({
-        availableTasks: tasks,
-        workQueue: snap.work_queue,
-        ui: state.villageUi,
-        autoPoll: state.autoPoll,
-        pollIntervalSec: POLL_INTERVAL_SEC,
-      })}
 
-      <header class="header-bar">
-        <div class="row-between">
-          <div class="row">
-            <h1 class="title-lg">geonGraph 상황판</h1>
+      <header class="header-bar header-compact">
+        <div class="compact-bar-row">
+          <nav class="compact-tabs" aria-label="상황판 탭">
+            ${tabBtn("village", "🏘 RPG 마을")}
+            ${tabBtn("all", "전체")}
+            ${tabBtn("pm", "PM 현황")}
+            ${tabBtn("leaders", `리더 (${snap.boards.length})`)}
+            ${tabBtn("watch", `감시 (${snap.events_total})`)}
+            ${tabBtn("intervene", "PM 개입")}
+          </nav>
+
+          ${renderWorkQueueInlineControls({
+            workQueue: snap.work_queue,
+            ui: state.villageUi,
+            autoPoll: state.autoPoll,
+            pollIntervalSec: POLL_INTERVAL_SEC,
+          })}
+
+          <div class="row compact-right-group">
             ${webBridgeBadge}
-            <span class="${origin.cls}" title="task_root: ${esc(snap.task_root || "-")}">
-              <span class="dot" aria-hidden="true"></span>
-              ${esc(origin.label)}
-            </span>
-            ${snap.task_id ? `<span class="chip mono">${esc(snap.task_id)}</span>` : ""}
-            ${snap.task_id ? statusBadge(st.task_status) : ""}
-            ${snap.task_id ? `<span class="mono tiny muted">req v${esc(st.request_version ?? 1)}</span>` : ""}
-          </div>
-          <div class="mono tiny muted">갱신: ${esc(snap.generated_at)}</div>
-        </div>
-
-        <div class="row-between">
-          <div class="row" style="flex:1;min-width:180px;">
-            <select id="gg-task-select" aria-label="태스크 및 소스 선택" style="flex:1;min-width:170px;max-width:390px;">
+            <select id="gg-task-select" class="compact-task-select" aria-label="태스크 및 소스 선택" title="활성 태스크 전환">
               ${taskOptions}
             </select>
-          </div>
-          <div class="row">
-            <button class="btn btn-xs" id="gg-refresh-btn" ${state.refreshing ? "disabled" : ""}>
-              ${state.refreshing ? "갱신 중…" : "새로고침"}
-            </button>
-            <button class="btn btn-xs ${state.autoPoll ? "btn-active" : ""}" id="gg-poll-btn">
-              ${POLL_INTERVAL_SEC}초 자동갱신: ${state.autoPoll ? "ON" : "OFF"}
+            <button class="btn btn-xs" id="gg-refresh-btn" ${state.refreshing ? "disabled" : ""} title="수동 새로고침 (갱신: ${esc(snap.generated_at)})">
+              ${state.refreshing ? "갱신…" : "새로고침"}
             </button>
           </div>
         </div>
 
-        <nav class="tabs" aria-label="상황판 탭">
-          ${tabBtn("village", "🏘 RPG 마을")}
-          ${tabBtn("all", "전체")}
-          ${tabBtn("pm", "PM 현황")}
-          ${tabBtn("leaders", `리더 3구획 (${snap.boards.length})`)}
-          ${tabBtn("watch", `5종 감시 (${snap.events_total})`)}
-          ${tabBtn("intervene", "PM 개입")}
-        </nav>
+        ${nonVillageTaskRow}
+        ${renderWorkQueueDrawer({
+          availableTasks: tasks,
+          workQueue: snap.work_queue,
+          ui: state.villageUi,
+        })}
       </header>
 
       ${snap.error ? `<div class="banner err"><strong>태스크 미탐색</strong><div>${esc(snap.error)}</div></div>` : ""}
