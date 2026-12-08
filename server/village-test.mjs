@@ -139,6 +139,11 @@ function createSyntheticVillageWorkspace() {
       HARNESS_SOL_ROOT: solRoot,
       HARNESS_BRAIN_ROOT: brainRoot,
       HARNESS_WINDOWS_CONFIG_DIR: winCfgDir,
+      HARNESS_TARGETS_FILE: "",
+      HARNESS_VM_ROOT: "",
+      HARNESS_WSL_ROOT: "",
+      HARNESS_PRODUCT_ROOT: "",
+      HARNESS_FIXTURE_ROOT: "",
     },
   };
 }
@@ -148,15 +153,19 @@ const BASE_ENV = {
   ...process.env,
   ...MCP_ENV,
 };
-const HAS_CONFIGURED_ROOT = [
+const CONFIGURED_ROOTS = [
+  BASE_ENV.HARNESS_VM_ROOT,
   BASE_ENV.HARNESS_TASK_ROOT,
   BASE_ENV.HARNESS_WINDOWS_ROOT,
   BASE_ENV.HARNESS_PRODUCT_ROOT,
   BASE_ENV.HARNESS_FALLBACK_ROOT,
   BASE_ENV.HARNESS_FIXTURE_ROOT,
-].some((r) => typeof r === "string" && r.trim() && fs.existsSync(path.join(path.resolve(r.trim()), ".agents", ".tasks")));
+].filter((r) => typeof r === "string" && r.trim());
+const HAS_AUTHOR_LIVE_SET = ["HRN-20261207-002", "HRN-20261207-101", "HRN-20261207-001"].every((tid) =>
+  CONFIGURED_ROOTS.some((r) => fs.existsSync(path.join(path.resolve(r.trim()), ".agents", ".tasks", tid, "status.yml")))
+);
 
-const SYNTHETIC = HAS_CONFIGURED_ROOT ? null : createSyntheticVillageWorkspace();
+const SYNTHETIC = HAS_AUTHOR_LIVE_SET ? null : createSyntheticVillageWorkspace();
 const SERVER_ENV = SYNTHETIC ? { ...BASE_ENV, ...SYNTHETIC.env } : BASE_ENV;
 
 class StdioRpcClient {

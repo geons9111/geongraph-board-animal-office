@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "targets": [
+    {
+      "id": "linux-vm-dev",
+      "label": "Linux VM (Y:\\workspace\\sample-platform)",
+      "kind": "linux_vm",
+      "root": "Y:\\workspace\\sample-platform",
+      "scan_children": false,
+      "enabled": true,
+      "pmo_config_dir": "Y:\\.config\\ai-harness"
+    },
+    {
+      "id": "windows-work",
+      "label": "Windows 로컬 (C:\\work 이하)",
+      "kind": "windows",
+      "root": "C:\\work",
+      "scan_children": true,
+      "enabled": true,
+      "pmo_config_dir": "C:\\Users\\<user>\\.config\\ai-harness"
+    },
+    {
+      "id": "wsl2-ubuntu",
+      "label": "WSL2 (\\\\wsl.localhost\\Ubuntu-24.04)",
+      "kind": "wsl2",
+      "root": "\\\\wsl.localhost\\Ubuntu-24.04\\home\\<user>\\workspace",
+      "scan_children": true,
+      "enabled": false,
+      "pmo_config_dir": "\\\\wsl.localhost\\Ubuntu-24.04\\home\\<user>\\.config\\ai-harness"
+    },
+    {
+      "id": "sample-fixture",
+      "label": "Sample Fixture (pos_01_complete)",
+      "kind": "fixture",
+      "root": "Y:\\workspace\\sample-platform\\90_common\\devenv-ai-harness\\tests\\fixtures\\pos_01_complete",
+      "scan_children": false,
+      "enabled": true,
+      "pmo_config_dir": null
+    }
+  ]
+}

@@ -446,8 +446,12 @@ async function main() {
       });
       assert.ok(!winRes.isError, `open_board (Windows Local) returned isError: ${JSON.stringify(winRes)}`);
       const winSnap = winRes.structuredContent;
-      assert.equal(winSnap?.origin_kind, "windows_local", `Expected origin_kind=windows_local, got ${winSnap?.origin_kind}`);
-      assert.equal(winSnap?.origin_label, "Windows Local", `Expected origin_label='Windows Local', got ${winSnap?.origin_label}`);
+      if (process.platform === "win32") {
+        assert.equal(winSnap?.origin_kind, "windows_local", `Expected origin_kind=windows_local, got ${winSnap?.origin_kind}`);
+        assert.equal(winSnap?.origin_label, "Windows Local", `Expected origin_label='Windows Local', got ${winSnap?.origin_label}`);
+      } else {
+        assert.equal(winSnap?.origin_kind, "linux_vm_live", `Expected origin_kind=linux_vm_live on POSIX, got ${winSnap?.origin_kind}`);
+      }
       assert.equal(winSnap?.task_id, "HRN-WIN-SMOKE");
       results.push({
         step: "4c. Windows Local origin classification",

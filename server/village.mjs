@@ -14,6 +14,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import yaml from "js-yaml";
 import { resolveDefaultBrainRoot } from "./top-mandatory.mjs";
+import { expandTargetWorkspaceRoots, isRemotePathOffline, loadPlatformTargets } from "./targets.mjs";
 
 const ANOMALY_KEYS = [
   "plan_delayed",
@@ -105,6 +106,7 @@ function normalizePathKey(p) {
 }
 
 function safeStat(p) {
+  if (!p || isRemotePathOffline(p)) return null;
   try {
     return fs.statSync(p);
   } catch {
@@ -231,11 +233,15 @@ function computeDivergencesCount(declaredItems, observedItems) {
 }
 
 export function isLiveOrigin(originKind) {
-  return originKind === "wsl2_live" || originKind === "windows_local";
+  return (
+    originKind === "wsl2_live" ||
+    originKind === "linux_vm_live" ||
+    originKind === "windows_local"
+  );
 }
 
 export function houseIdForOrigin(originKind) {
-  if (originKind === "wsl2_live") return "wsl2-house";
+  if (originKind === "wsl2_live" || originKind === "linux_vm_live") return "wsl2-house";
   if (originKind === "windows_local") return "windows-house";
   return "training-hut";
 }
@@ -488,8 +494,12 @@ function resolvePmoConfigDirs(env = process.env) {
       : null;
 
   const wslCandidates = [
+    env.HARNESS_VM_CONFIG_DIR,
     env.HARNESS_WSL_CONFIG_DIR,
     wslPidPath && safeStat(wslPidPath)?.isFile() ? path.dirname(wslPidPath) : null,
+    ...loadPlatformTargets(env)
+      .filter((t) => t.enabled !== false && (t.kind === "linux_vm" || t.kind === "wsl2") && t.pmo_config_dir)
+      .map((t) => t.pmo_config_dir),
     wslDerivedFromHome,
     process.platform !== "win32" ? path.join(os.homedir(), ".config", "ai-harness") : null,
   ].filter(Boolean);
@@ -530,10 +540,30 @@ function scanDirectoryTree(rootDir, { nowMs = Date.now(), maxDepth = MAX_TREE_DE
     } catch {
       return [];
     }
+    // Bound per-directory stat fanout so large SMB/network folders (e.g. 400+ task dirs) stay fast.
+    const filteredEntries = entries.filter((ent) => !TREE_IGNORE_DIRS.has(ent.name));
+    const maxStatCandidates = Math.max(maxNodes * 2, 48);
+    let candidateEntries = filteredEntries;
+    if (filteredEntries.length > maxStatCandidates) {
+      const priorityRank = (name) => {
+        if (/^HRN-/i.test(name)) return 0;
+        if (/^(?:status\.yml|board\.yml|events\.jsonl|task-request\.yml|handoff\.yml|result\.yml|inbox|assignments|runs|evidence)$/i.test(name)) return 1;
+        return 2;
+      };
+      candidateEntries = [...filteredEntries]
+        .sort((a, b) => {
+          const pa = priorityRank(a.name);
+          const pb = priorityRank(b.name);
+          if (pa !== pb) return pa - pb;
+          if (a.isDirectory() !== b.isDirectory()) return a.isDirectory() ? -1 : 1;
+          return b.name.localeCompare(a.name);
+        })
+        .slice(0, maxStatCandidates);
+    }
+
     // Sort dirs first, then most recently modified files first
     const items = [];
-    for (const ent of entries) {
-      if (TREE_IGNORE_DIRS.has(ent.name)) continue;
+    for (const ent of candidateEntries) {
       const abs = path.join(currentDir, ent.name);
       const st = safeStat(abs);
       if (!st) continue;
@@ -621,41 +651,169 @@ function parseTranscriptEntries(transcriptPath) {
   return entries;
 }
 
+function cleanUtteranceText(raw) {
+  let s = String(raw || "");
+  s = s.replace(/<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>/gi, " ");
+  s = s.replace(/<SYSTEM_MESSAGE>[\s\S]*?<\/SYSTEM_MESSAGE>/gi, " ");
+  s = s.replace(/<\/?USER_REQUEST>/gi, " ");
+  s = s.replace(/\[상황판 최상단 확인 시각:[^\]]*\]\s*PM 헬스:[^\n]*/g, " ");
+  s = s.replace(/^>\s*\*\*선제 보고[^\n]*/gm, " ");
+  s = s.replace(/^#+\s*/gm, "");
+  s = s.replace(/\s+/g, " ").trim();
+  return s;
+}
+
+function unwrapToolArg(val) {
+  if (val === null || val === undefined) return "";
+  const s = String(val).trim();
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (typeof parsed === "string") return parsed.trim();
+    } catch {
+      return s.slice(1, -1).trim();
+    }
+  }
+  return s;
+}
+
+function formatToolCallActivity(tc) {
+  if (!tc || typeof tc !== "object") return null;
+  const name = String(tc.name || "");
+  const rawArgs = tc.args && typeof tc.args === "object"
+    ? tc.args
+    : tc.arguments && typeof tc.arguments === "object"
+      ? tc.arguments
+      : {};
+  const arg = (...keys) => {
+    for (const k of keys) {
+      const v = unwrapToolArg(rawArgs[k]);
+      if (v) return v;
+    }
+    return "";
+  };
+  const baseName = (p) => {
+    if (!p || typeof p !== "string") return "";
+    const parts = p.replace(/\\/g, "/").split("/").filter(Boolean);
+    return parts[parts.length - 1] || p;
+  };
+  if (name === "edit_file") {
+    const f = baseName(arg("Path", "path"));
+    return { badge: `✏️ 편집: ${f || "파일"}`, text: `파일 수정 중: ${f || "코드"}`, icon: "✏️" };
+  }
+  if (name === "write_file") {
+    const f = baseName(arg("Path", "path"));
+    return { badge: `📝 생성: ${f || "파일"}`, text: `파일 작성 중: ${f || "문서/코드"}`, icon: "📝" };
+  }
+  if (name === "read_file") {
+    const f = baseName(arg("Path", "path"));
+    return { badge: `📖 분석: ${f || "파일"}`, text: `코드·문서 분석 중: ${f || "파일"}`, icon: "📖" };
+  }
+  if (name === "run_command") {
+    const summary = arg("toolSummary", "CommandLine");
+    const short = summary.length > 34 ? `${summary.slice(0, 33)}…` : summary;
+    const isTest = /test|pytest|smoke|verify|build/i.test(summary);
+    return {
+      badge: `${isTest ? "🧪" : "⚙️"} ${short || "명령 실행"}`,
+      text: `${isTest ? "빌드/검증" : "명령 실행"}: ${summary.slice(0, 76) || "shell"}`,
+      icon: isTest ? "🧪" : "⚙️",
+    };
+  }
+  if (name === "search_web") {
+    const q = arg("query");
+    return {
+      badge: `🔍 웹검색: ${q.slice(0, 22)}${q.length > 22 ? "…" : ""}`,
+      text: `외부 자료 벤치마크 검색: ${q.slice(0, 68)}`,
+      icon: "🔍",
+    };
+  }
+  if (name === "invoke_subagent") {
+    const role = arg("Role") || "서브에이전트";
+    return {
+      badge: `🤝 위임: ${role.slice(0, 22)}`,
+      text: `서브에이전트 위임: ${role}`,
+      icon: "🤝",
+    };
+  }
+  if (name === "send_message") {
+    return {
+      badge: "📨 에이전트 보고",
+      text: truncateText(arg("Message") || "메시지 전달", 100),
+      icon: "📨",
+    };
+  }
+  if (name === "call_mcp_tool") {
+    const t = arg("ToolName") || "mcp";
+    return { badge: `🔌 MCP: ${t}`, text: `MCP 도구 호출: ${t}`, icon: "🔌" };
+  }
+  if (name) {
+    return { badge: `🔧 ${name}`, text: `도구 실행: ${name}`, icon: "🔧" };
+  }
+  return null;
+}
+
+function extractRecentActivities(entries, maxItems = 4) {
+  const out = [];
+  for (let i = entries.length - 1; i >= 0 && out.length < maxItems; i--) {
+    const e = entries[i];
+    if (e.type === "PLANNER_RESPONSE" && Array.isArray(e.tool_calls)) {
+      for (let j = e.tool_calls.length - 1; j >= 0 && out.length < maxItems; j--) {
+        const act = formatToolCallActivity(e.tool_calls[j]);
+        if (act) {
+          out.push({
+            ts: String(e.created_at || ""),
+            badge: act.badge,
+            text: act.text,
+            icon: act.icon,
+          });
+        }
+      }
+    }
+  }
+  return out;
+}
+
 function extractSpeechFromTranscriptEntries(entries) {
+  const recentActivities = extractRecentActivities(entries, 4);
+  const latestAct = recentActivities[0] || null;
   for (let i = entries.length - 1; i >= 0; i--) {
     const e = entries[i];
-    if (e.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) {
-      return {
-        ts: String(e.created_at || ""),
-        text: truncateText(e.content, 140),
-        kind: "planner",
-      };
-    }
     if (e.type === "PLANNER_RESPONSE" && Array.isArray(e.tool_calls) && e.tool_calls.length > 0) {
       const tc = e.tool_calls[e.tool_calls.length - 1];
-      const name = String(tc?.name || "tool");
-      if (name === "send_message" && tc?.arguments?.Message) {
+      const act = formatToolCallActivity(tc);
+      if (act) {
         return {
           ts: String(e.created_at || ""),
-          text: truncateText(tc.arguments.Message, 140),
-          kind: "subagent_report",
+          text: truncateText(act.text, 140),
+          action_badge: act.badge,
+          kind: String(tc?.name || "tool"),
+          recent_activities: recentActivities,
         };
       }
-      if (name === "invoke_subagent" && tc?.arguments?.Role) {
+    }
+    if (e.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) {
+      const cleaned = cleanUtteranceText(e.content);
+      if (cleaned) {
         return {
           ts: String(e.created_at || ""),
-          text: truncateText(`서브에이전트 호출: ${tc.arguments.Role}`, 140),
-          kind: "subagent_invoke",
+          text: truncateText(cleaned, 140),
+          action_badge: latestAct?.badge || "💬 응답 완료",
+          kind: "planner",
+          recent_activities: recentActivities,
         };
       }
     }
     if (e.type === "USER_INPUT" && typeof e.content === "string" && e.content.trim()) {
-      const raw = e.content.replace(/<\/?SYSTEM_MESSAGE>/g, "").trim();
-      return {
-        ts: String(e.created_at || ""),
-        text: truncateText(raw, 140),
-        kind: "user_input",
-      };
+      const cleaned = cleanUtteranceText(e.content);
+      if (cleaned) {
+        return {
+          ts: String(e.created_at || ""),
+          text: truncateText(`요청 처리: ${cleaned}`, 140),
+          action_badge: latestAct?.badge || "📥 요청 수신",
+          kind: "user_input",
+          recent_activities: recentActivities,
+        };
+      }
     }
   }
   return null;
@@ -665,12 +823,12 @@ function inferSubagentRole(transcriptPath, entries) {
   const head = readHeadUtf8(transcriptPath, 4096);
   const firstLine = head.split(/\r?\n/)[0] || "";
   const combined = `${firstLine} ${entries.slice(0, 3).map((e) => String(e.content || "")).join(" ")}`;
-  if (/RPG 마을|geongraph-board|상황판/i.test(combined)) return "상황판·RPG 빌더";
-  if (/sol|리뷰|증빙|7994b87/i.test(combined)) return "Sol 증빙 정찰병";
-  if (/pmo|daemon|데몬|wsl|windows/i.test(combined)) return "PMO 관제 정찰병";
-  if (/테스트|pytest|smoke|검증/i.test(combined)) return "회귀 검증 정찰병";
+  if (/RPG 마을|오피스|geongraph-board|상황판/i.test(combined)) return "상황판·오피스 빌더";
+  if (/sol|리뷰|증빙|7994b87/i.test(combined)) return "리뷰 에이전트";
+  if (/pmo|daemon|데몬|wsl|windows/i.test(combined)) return "PMO 에이전트";
+  if (/테스트|pytest|smoke|검증/i.test(combined)) return "검증 에이전트";
   if (/sender=/i.test(combined)) return "위임 서브에이전트";
-  return "정찰 서브에이전트";
+  return "서브에이전트";
 }
 
 function scanPmBrain(topMandatory, nowMs) {
@@ -732,64 +890,73 @@ function scanPmBrain(topMandatory, nowMs) {
     sessions[0] ||
     null;
 
+  let pmActionBadge = "🧭 거버넌스 감시";
+  let pmActivities = [];
   if (pmSession) {
     const entries = parseTranscriptEntries(pmSession.trPath);
     const speech = extractSpeechFromTranscriptEntries(entries);
     if (speech) {
       pmSpeech = speech.text;
       if (speech.ts) pmLastTs = speech.ts;
+      if (speech.action_badge) pmActionBadge = speech.action_badge;
+      if (Array.isArray(speech.recent_activities)) pmActivities = speech.recent_activities;
     }
-    // Extract up to 5 recent PM planner/user utterances for dialogue feed
+    // Extract up to 5 recent PM planner/tool activities for dialogue feed
     let added = 0;
     for (let i = entries.length - 1; i >= 0 && added < 5; i--) {
       const e = entries[i];
+      if (e.type === "PLANNER_RESPONSE" && Array.isArray(e.tool_calls) && e.tool_calls.length > 0) {
+        const tc = e.tool_calls[e.tool_calls.length - 1];
+        const act = formatToolCallActivity(tc);
+        if (act) {
+          dialogues.push({
+            id: `brain-tc-${pmSession.id.slice(0, 6)}-${e.step_index ?? i}`,
+            ts: String(e.created_at || pmSession.mtimeIso),
+            from_house: "pm-hall",
+            to_house: tc?.name === "invoke_subagent" ? "pm-hall" : "pm-hall",
+            link_id: "pm-to-subagents",
+            speaker: tc?.name === "invoke_subagent" ? `사자 PM → ${String(tc?.arguments?.Role || "서브에이전트")}` : `사자 PM (${act.icon})`,
+            speaker_role: "pm",
+            kind: tc?.name === "invoke_subagent" ? "subagent_invoke" : "tool_call",
+            text: truncateText(act.text, 160),
+            file_uri: toSafeFileUri(pmSession.trPath),
+            task_id: null,
+          });
+          added += 1;
+          continue;
+        }
+      }
       if (e.type === "PLANNER_RESPONSE" && typeof e.content === "string" && e.content.trim()) {
+        const cleaned = cleanUtteranceText(e.content);
+        if (!cleaned) continue;
         dialogues.push({
           id: `brain-pm-${pmSession.id.slice(0, 6)}-${e.step_index ?? i}`,
           ts: String(e.created_at || pmSession.mtimeIso),
           from_house: "pm-hall",
           to_house: "pm-hall",
           link_id: "pm-to-subagents",
-          speaker: `촌장 PM (${pmSession.id.slice(0, 6)})`,
+          speaker: `사자 PM (${pmSession.id.slice(0, 6)})`,
           speaker_role: "pm",
           kind: "pm_utterance",
-          text: truncateText(e.content, 160),
+          text: truncateText(cleaned, 160),
           file_uri: toSafeFileUri(pmSession.trPath),
           task_id: null,
         });
         added += 1;
-      } else if (e.type === "PLANNER_RESPONSE" && Array.isArray(e.tool_calls)) {
-        for (const tc of e.tool_calls) {
-          if (tc?.name === "invoke_subagent" && tc?.arguments?.Role) {
-            dialogues.push({
-              id: `brain-inv-${pmSession.id.slice(0, 6)}-${e.step_index ?? i}`,
-              ts: String(e.created_at || pmSession.mtimeIso),
-              from_house: "pm-hall",
-              to_house: "pm-hall",
-              link_id: "pm-to-subagents",
-              speaker: `촌장 PM → ${String(tc.arguments.Role)}`,
-              speaker_role: "pm",
-              kind: "subagent_invoke",
-              text: truncateText(`정찰 위임: ${tc.arguments.Role} — ${tc.arguments.Prompt || ""}`, 160),
-              file_uri: toSafeFileUri(pmSession.trPath),
-              task_id: null,
-            });
-            added += 1;
-            break;
-          }
-        }
       }
     }
   }
 
   units.push({
     id: `pm-${pmConvId ? pmConvId.slice(0, 8) : "mayor"}`,
-    name: "촌장 PM",
+    name: "사자 PM",
     role: "Antigravity PM",
     sprite: "mayor",
     status: pmHealth.level || "unknown",
     active: Boolean(pmSession && nowMs - pmSession.mtimeMs <= ACTIVE_SUBAGENT_WINDOW_MS),
     quest_marker: pmHealth.level === "critical" ? "!" : pmHealth.level === "warn" ? "?" : "·",
+    action_badge: pmActionBadge,
+    recent_activities: pmActivities,
     speech: pmSpeech,
     meta: `${pmHealth.step_count ?? 0} steps · ${pmHealth.size_kb ?? 0} KB · ${pmConvId ? pmConvId.slice(0, 8) : "-"}`,
     ts: pmLastTs,
@@ -810,12 +977,14 @@ function scanPmBrain(topMandatory, nowMs) {
     const shortId = sub.id.slice(0, 8);
     units.push({
       id: `sub-${shortId}`,
-      name: `정찰병 ${shortId.slice(0, 4)}`,
+      name: `에이전트 ${shortId.slice(0, 4)}`,
       role,
       sprite: "scout",
       status: isActive ? "running" : "idle",
       active: isActive,
       quest_marker: isActive ? "⚔" : "·",
+      action_badge: speech?.action_badge || (isActive ? "⚔ 실행 중" : "⏸ 대기"),
+      recent_activities: speech?.recent_activities || [],
       speech: speech?.text || `${role} 작업 대기/완료`,
       meta: `${Math.round(sub.size / 1024)} KB · ${isActive ? "LIVE 활성" : "최근 6h"}`,
       ts: speech?.ts || sub.mtimeIso,
@@ -862,81 +1031,269 @@ function scanPmBrain(topMandatory, nowMs) {
   };
 }
 
+const HEARTBEAT_MIN_STALE_SEC = 60;
+
+/**
+ * Parse and validate `~/.config/ai-harness/pmo-heartbeat.json` (HRN-REQ-046, 10-key schema)
+ * together with `pmo.pid` fallback, returning a deterministic liveness status:
+ *   - "running"      : valid heartbeat with state="running" and fresh last_tick_utc (<= max(3*tick_interval_sec, 60s))
+ *   - "stale"        : heartbeat state="running" with expired last_tick_utc, OR remote PID file without heartbeat
+ *   - "stopped"      : heartbeat state="stopped", OR dead local Windows PID
+ *   - "unobservable" : missing heartbeat & PID, or malformed/incomplete heartbeat JSON
+ */
+export function evaluatePmoLiveness({
+  configDir = null,
+  envPid = null,
+  pidFilenames = ["pmo.pid"],
+  logFilenames = ["pmo.log"],
+  isLocalWindows = false,
+  nowMs = Date.now(),
+} = {}) {
+  if (configDir && isRemotePathOffline(configDir, { nowMs })) {
+    return {
+      status: "unobservable",
+      pid: null,
+      ts: null,
+      heartbeat: null,
+      heartbeat_path: path.join(configDir, "pmo-heartbeat.json"),
+      reason: "원격 볼륨/VM 오프라인 (자동 스킵 · Windows 단독 계속 동작)",
+      logTail: "",
+    };
+  }
+  let pidInfo = { pid: null, pidPath: null, pidStat: null };
+  for (const fname of pidFilenames) {
+    const cand = parsePidSource(pidInfo.pid ? null : envPid, configDir, fname);
+    if (cand.pid) {
+      pidInfo = cand;
+      break;
+    }
+  }
+
+  const logPath = configDir
+    ? logFilenames.map((f) => path.join(configDir, f)).find((p) => safeStat(p)?.isFile()) || null
+    : null;
+  const logTail = logPath ? truncateText(readTailUtf8(logPath, 512), 80) : "";
+
+  const hbPath = configDir ? path.join(configDir, "pmo-heartbeat.json") : null;
+  const hbStat = hbPath ? safeStat(hbPath) : null;
+
+  if (hbPath && hbStat && hbStat.isFile()) {
+    let rawObj = null;
+    try {
+      rawObj = JSON.parse(fs.readFileSync(hbPath, "utf8"));
+    } catch {
+      return {
+        status: "unobservable",
+        pid: pidInfo.pid,
+        ts: hbStat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z"),
+        heartbeat: null,
+        heartbeat_path: hbPath,
+        reason: "pmo-heartbeat.json JSON 파싱 실패",
+        logTail,
+      };
+    }
+
+    const validState = rawObj && (rawObj.state === "running" || rawObj.state === "stopped");
+    const lastTickStr = typeof rawObj?.last_tick_utc === "string" ? rawObj.last_tick_utc.trim() : "";
+    const lastTickMs = lastTickStr ? Date.parse(lastTickStr) : Number.NaN;
+    const hbPid =
+      Number.isInteger(rawObj?.pid) && rawObj.pid > 0
+        ? rawObj.pid
+        : Number.isInteger(Number(rawObj?.pid)) && Number(rawObj?.pid) > 0
+          ? Number(rawObj.pid)
+          : pidInfo.pid;
+    const tickIntervalSec =
+      Number.isFinite(Number(rawObj?.tick_interval_sec)) && Number(rawObj.tick_interval_sec) > 0
+        ? Number(rawObj.tick_interval_sec)
+        : 5;
+
+    if (!validState || (rawObj.state === "running" && !Number.isFinite(lastTickMs))) {
+      return {
+        status: "unobservable",
+        pid: hbPid,
+        ts: hbStat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z"),
+        heartbeat: null,
+        heartbeat_path: hbPath,
+        reason: "pmo-heartbeat.json 필수 필드(state/last_tick_utc) 누락 또는 형식 오류",
+        logTail,
+      };
+    }
+
+    const normalizedHb = {
+      schema_version: String(rawObj.schema_version || "1.0"),
+      pid: hbPid ?? null,
+      host: typeof rawObj.host === "string" ? rawObj.host : null,
+      adapter: typeof rawObj.adapter === "string" ? rawObj.adapter : null,
+      state: rawObj.state,
+      started_at_utc: typeof rawObj.started_at_utc === "string" ? rawObj.started_at_utc : null,
+      last_tick_utc: lastTickStr || null,
+      tick_interval_sec: tickIntervalSec,
+      pending_inbox_count:
+        Number.isFinite(Number(rawObj.pending_inbox_count)) && Number(rawObj.pending_inbox_count) >= 0
+          ? Number(rawObj.pending_inbox_count)
+          : 0,
+      active_task_ids: Array.isArray(rawObj.active_task_ids)
+        ? rawObj.active_task_ids.map((v) => String(v))
+        : [],
+    };
+
+    if (normalizedHb.state === "stopped") {
+      return {
+        status: "stopped",
+        pid: normalizedHb.pid,
+        ts: normalizedHb.last_tick_utc || hbStat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z"),
+        heartbeat: normalizedHb,
+        heartbeat_path: hbPath,
+        reason: `PMO 정상 정지 기록 (${normalizedHb.host || "host"}/${normalizedHb.adapter || "-"})`,
+        logTail,
+      };
+    }
+
+    const thresholdSec = Math.max(3 * tickIntervalSec, HEARTBEAT_MIN_STALE_SEC);
+    const ageMs = nowMs - lastTickMs;
+    const ageSec = Math.max(0, Math.round(ageMs / 1000));
+    if (ageMs <= thresholdSec * 1000) {
+      return {
+        status: "running",
+        pid: normalizedHb.pid,
+        ts: normalizedHb.last_tick_utc,
+        heartbeat: normalizedHb,
+        heartbeat_path: hbPath,
+        reason: `하트비트 정상 (${ageSec}s 전 · ${normalizedHb.host || "host"}/${normalizedHb.adapter || "-"} · inbox=${normalizedHb.pending_inbox_count})`,
+        logTail,
+      };
+    }
+
+    return {
+      status: "stale",
+      pid: normalizedHb.pid,
+      ts: normalizedHb.last_tick_utc,
+      heartbeat: normalizedHb,
+      heartbeat_path: hbPath,
+      reason: `하트비트 만료 (${ageSec}s > ${thresholdSec}s · PID 잔존 오판 방지)`,
+      logTail,
+    };
+  }
+
+  // Fallback when pmo-heartbeat.json is absent: NEVER falsely assume remote PID file alone is running.
+  if (pidInfo.pid) {
+    const pidTs = pidInfo.pidStat ? pidInfo.pidStat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z") : null;
+    if (isLocalWindows) {
+      const alive = isWindowsPidAlive(pidInfo.pid);
+      return {
+        status: alive ? "running" : "stopped",
+        pid: pidInfo.pid,
+        ts: pidTs,
+        heartbeat: null,
+        heartbeat_path: hbPath,
+        reason: alive
+          ? `로컬 프로세스 PID ${pidInfo.pid} 활성 (pmo-heartbeat.json 미생성)`
+          : `로컬 프로세스 PID ${pidInfo.pid} 비활성`,
+        logTail,
+      };
+    }
+    return {
+      status: "stale",
+      pid: pidInfo.pid,
+      ts: pidTs,
+      heartbeat: null,
+      heartbeat_path: hbPath,
+      reason: `PID ${pidInfo.pid} 파일만 존재 · pmo-heartbeat.json 미탐지 (생존 미확인)`,
+      logTail,
+    };
+  }
+
+  return {
+    status: "unobservable",
+    pid: null,
+    ts: null,
+    heartbeat: null,
+    heartbeat_path: hbPath,
+    reason: "pmo-heartbeat.json 및 PID 미탐지",
+    logTail,
+  };
+}
+
 function scanPmoTower(availableTasks, env, nowMs) {
   const { winDir, wslDir } = resolvePmoConfigDirs(env);
   const units = [];
   const treeNodes = [];
 
-  // WSL2 Guard Captain
-  const wslPidInfo = parsePidSource(env.HARNESS_WSL_PID, wslDir, "pmo-wsl.pid");
-  let wslPid = wslPidInfo.pid;
-  let wslStatus = "unknown";
-  let wslSpeech = "WSL2 PMO PID 미탐지 (오프라인 또는 미기동)";
-  let wslTs = wslPidInfo.pidStat
-    ? wslPidInfo.pidStat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z")
-    : null;
-  if (wslDir || wslPid) {
-    const logPath = wslDir ? path.join(wslDir, "pmo-wsl.log") : null;
-    const latestWslTask = availableTasks.find((t) => t.origin_kind === "wsl2_live");
-    const latestWslMs = latestWslTask?.updated_at ? Date.parse(latestWslTask.updated_at) : 0;
-    const recentlyHeartbeating = Boolean(latestWslMs && nowMs - latestWslMs <= 15 * 60 * 1000);
-    const stLog = logPath ? safeStat(logPath) : null;
-    let logTail = "";
-    if (stLog && stLog.isFile()) {
-      logTail = truncateText(readTailUtf8(logPath, 512), 80);
-    }
-    if (wslPid) {
-      wslStatus =
-        recentlyHeartbeating ||
-        (wslPidInfo.pidStat && nowMs - wslPidInfo.pidStat.mtimeMs <= 60 * 60 * 1000) ||
-        (!wslPidInfo.pidStat && Boolean(env.HARNESS_WSL_PID))
-          ? "running"
-          : "standby";
-      wslSpeech = logTail
-        ? `PID ${wslPid} 감시 중 · ${logTail}`
-        : `WSL2 PMO 데몬 PID ${wslPid} 대기/관제 중`;
-    }
-    if (wslDir) {
-      treeNodes.push(
-        makeFolderWrapper(
-          "wsl2/.config/ai-harness",
-          wslDir,
-          scanDirectoryTree(wslDir, { nowMs, maxDepth: 2, maxNodes: 24 }),
-          nowMs
-        )
-      );
-    }
+  const statusMarker = (st) => {
+    if (st === "running") return "⚔";
+    if (st === "stopped") return "·";
+    return "!";
+  };
+
+  // Linux VM / WSL2 Guard Captain (HRN-REQ-046)
+  const wslEval = evaluatePmoLiveness({
+    configDir: wslDir,
+    envPid: env.HARNESS_VM_PID || env.HARNESS_WSL_PID,
+    pidFilenames: ["pmo.pid", "pmo-vm.pid", "pmo-wsl.pid"],
+    logFilenames: ["pmo.log", "pmo-vm.log", "pmo-wsl.log"],
+    isLocalWindows: false,
+    nowMs,
+  });
+  const wslPid = wslEval.pid;
+  const wslStatus = wslEval.status;
+  const wslHb = wslEval.heartbeat;
+  const wslSpeech = wslEval.logTail
+    ? `${wslEval.reason} · ${wslEval.logTail}`
+    : wslEval.reason;
+  const wslMeta = wslHb
+    ? `PID ${wslPid ?? "-"} · ${wslStatus} · ${wslHb.host || "-"}/${wslHb.adapter || "-"} · tasks=${wslHb.active_task_ids.length}`
+    : wslPid
+      ? `PID ${wslPid} · ${wslStatus} · status/board 단일 writer`
+      : `${wslStatus} · 하트비트/PID 미확인`;
+
+  if (wslDir) {
+    treeNodes.push(
+      makeFolderWrapper(
+        "linux-vm/.config/ai-harness",
+        wslDir,
+        scanDirectoryTree(wslDir, { nowMs, maxDepth: 2, maxNodes: 24 }),
+        nowMs
+      )
+    );
   }
   units.push({
     id: "pmo-wsl2",
-    name: "WSL2 경비대장",
-    role: "PMO Daemon (WSL2)",
+    name: wslHb?.adapter ? `PMO 관제사 (${wslHb.adapter})` : "Linux VM PMO 관제사",
+    role: wslHb?.host ? `PMO Daemon (${wslHb.host})` : "PMO Daemon (Linux VM / WSL2)",
     sprite: "guard_wsl",
     status: wslStatus,
+    liveness_status: wslStatus,
     active: wslStatus === "running",
-    quest_marker: wslStatus === "running" ? "⚔" : wslPid ? "·" : "!",
+    quest_marker: statusMarker(wslStatus),
     speech: wslSpeech,
-    meta: wslPid ? `PID ${wslPid} · status/board 단일 writer` : "PID 미확인",
-    ts: wslTs,
+    meta: wslMeta,
+    ts: wslEval.ts,
+    heartbeat: wslHb,
     task_id: null,
     task_root: null,
   });
 
-  // Windows Guard Captain
-  const winPidInfo = parsePidSource(env.HARNESS_WINDOWS_PID, winDir, "pmo-windows.pid");
-  let winPid = winPidInfo.pid;
-  let winStatus = "unknown";
-  let winSpeech = "Windows PMO PID 미탐지 (오프라인 또는 미기동)";
-  let winTs = winPidInfo.pidStat
-    ? winPidInfo.pidStat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z")
-    : null;
-  if (winPid) {
-    const alive = isWindowsPidAlive(winPid);
-    winStatus = alive ? "running" : "stopped";
-    winSpeech = alive
-      ? `Windows PMO 데몬 PID ${winPid} 실시간 가동 중 (inbox 폴링)`
-      : `Windows PMO PID ${winPid} 기록됨 (현재 프로세스 비활성)`;
-  }
+  // Windows Guard Captain (HRN-REQ-046)
+  const winEval = evaluatePmoLiveness({
+    configDir: winDir,
+    envPid: env.HARNESS_WINDOWS_PID,
+    pidFilenames: ["pmo.pid", "pmo-windows.pid"],
+    logFilenames: ["pmo.log", "pmo-windows.log"],
+    isLocalWindows: true,
+    nowMs,
+  });
+  const winPid = winEval.pid;
+  const winStatus = winEval.status;
+  const winHb = winEval.heartbeat;
+  const winSpeech = winEval.logTail
+    ? `${winEval.reason} · ${winEval.logTail}`
+    : winEval.reason;
+  const winMeta = winHb
+    ? `PID ${winPid ?? "-"} · ${winStatus} · ${winHb.host || "-"}/${winHb.adapter || "-"}`
+    : winPid
+      ? `PID ${winPid} · ${winStatus}`
+      : `${winStatus} · 하트비트/PID 미확인`;
+
   if (winDir) {
     treeNodes.push(
       makeFolderWrapper(
@@ -949,20 +1306,22 @@ function scanPmoTower(availableTasks, env, nowMs) {
   }
   units.push({
     id: "pmo-windows",
-    name: "Windows 경비대장",
-    role: "PMO Daemon (Win)",
+    name: "Windows PMO 관제사",
+    role: winHb?.host ? `PMO Daemon (${winHb.host})` : "PMO Daemon (Win)",
     sprite: "guard_win",
     status: winStatus,
+    liveness_status: winStatus,
     active: winStatus === "running",
-    quest_marker: winStatus === "running" ? "⚔" : winPid ? "·" : "!",
+    quest_marker: statusMarker(winStatus),
     speech: winSpeech,
-    meta: winPid ? `PID ${winPid} · ${winStatus}` : "PID 미확인",
-    ts: winTs,
+    meta: winMeta,
+    ts: winEval.ts,
+    heartbeat: winHb,
     task_id: null,
     task_root: null,
   });
 
-  // Count pending inbox commands across live tasks
+  // Count pending inbox commands across live tasks (or heartbeat reported count)
   let pendingInboxCount = 0;
   for (const t of availableTasks) {
     if (!t.is_live) continue;
@@ -979,6 +1338,9 @@ function scanPmoTower(availableTasks, env, nowMs) {
       // ignore
     }
   }
+  if (pendingInboxCount === 0) {
+    pendingInboxCount = (wslHb?.pending_inbox_count || 0) + (winHb?.pending_inbox_count || 0);
+  }
 
   return {
     winDir,
@@ -986,6 +1348,10 @@ function scanPmoTower(availableTasks, env, nowMs) {
     units,
     treeNodes,
     pendingInboxCount,
+    pmoHeartbeats: {
+      linux_vm: { status: wslStatus, pid: wslPid, heartbeat: wslHb, reason: wslEval.reason },
+      windows: { status: winStatus, pid: winPid, heartbeat: winHb, reason: winEval.reason },
+    },
   };
 }
 
@@ -1070,13 +1436,13 @@ function scanSolGuild(solRoot, addendumFromBrain, nowMs) {
     externalReviewItems.push({
       id: "ext-sol-7994b87",
       house_id: "sol-guild",
-      title: "격리 Azure VM 실기 시험 (7994b87 조건부 Go · Stage 1~3 대기)",
+      title: "격리 Azure VM 실기 시험 (조건부 Go · Stage 1~3 대기)",
       bucket: "needs_review",
-      badges: ["7994b87 조건부 Go", "Stage 1~3 대기", `증빙 ${evidenceFileCount}개`],
+      badges: ["조건부 Go", "Stage 1~3 대기", `증빙 ${evidenceFileCount}개`],
       file_path: targetFile,
       file_uri: toSafeFileUri(targetFile),
       updated_at: stEv ? stEv.mtime.toISOString().replace(/\.\d{3}Z$/, "Z") : null,
-      summary: "sol_evidence_7994b87 패키징 완료 · 격리 Azure VM 실기 시험(Stage 1~3) 대기 중",
+      summary: "리뷰 증빙 번들 패키징 완료 · 격리 Azure VM 실기 시험(Stage 1~3) 대기 중",
     });
 
     if (summaryFilePath) {
@@ -1087,10 +1453,10 @@ function scanSolGuild(solRoot, addendumFromBrain, nowMs) {
         from_house: "sol-guild",
         to_house: "pm-hall",
         link_id: "sol-to-pm",
-        speaker: "심판관 Sol",
+        speaker: "QA · JEV 리뷰어",
         speaker_role: "reviewer",
-        kind: "sol_verdict",
-        text: `7994b87 증빙(${evidenceFileCount}개 파일) 기준 조건부 Go — 격리 Azure VM Stage 1~3 실기 시험 대기`,
+        kind: "qa_verdict",
+        text: `리뷰 증빙(${evidenceFileCount}개 파일) 기준 조건부 Go — 격리 Azure VM Stage 1~3 실기 시험 대기`,
         file_uri: toSafeFileUri(summaryFilePath),
         task_id: null,
       });
@@ -1103,10 +1469,10 @@ function scanSolGuild(solRoot, addendumFromBrain, nowMs) {
         from_house: "wsl2-house",
         to_house: "sol-guild",
         link_id: "wsl2-to-sol",
-        speaker: "증빙 서기관",
+        speaker: "증빙 기록원",
         speaker_role: "scribe",
-        kind: "sol_evidence",
-        text: `05_sol_minimum_bundle_index.md 등 7994b87 증빙 ${evidenceFileCount}개 파일 패키징 완료`,
+        kind: "qa_evidence",
+        text: `리뷰 증빙 인덱스 등 증빙 ${evidenceFileCount}개 파일 패키징 완료`,
         file_uri: toSafeFileUri(indexFilePath),
         task_id: null,
       });
@@ -1133,7 +1499,7 @@ function scanSolGuild(solRoot, addendumFromBrain, nowMs) {
       from_house: "sol-guild",
       to_house: "pm-hall",
       link_id: "sol-to-pm",
-      speaker: "증빙 서기관",
+      speaker: "증빙 기록원",
       speaker_role: "scribe",
       kind: "design_addendum",
       text: "HRN-REQ-040 설계 추가안(pm_governance_design_addendum.md) 대기 중 — VM 시험 후 반영 예정",
@@ -1144,16 +1510,16 @@ function scanSolGuild(solRoot, addendumFromBrain, nowMs) {
 
   units.push({
     id: "sol-judge",
-    name: "심판관 Sol",
-    role: "외부 아키텍처 리뷰어",
+    name: "QA · JEV 리뷰어",
+    role: "독립 아키텍처 리뷰어",
     sprite: "judge",
     status: evidenceDir ? "verifying" : "idle",
     active: false,
     quest_marker: evidenceDir ? "?" : "·",
     speech: evidenceDir
-      ? "7994b87 조건부 Go · 격리 Azure VM 실기 시험(Stage 1~3) 합격 기준 대기 중"
-      : "sol/ 증빙 번들 경로 미탐지",
-    meta: evidenceDir ? `7994b87 기준 · ${externalReviewItems.length}건 확인 대기` : "대기",
+      ? "조건부 Go · 격리 Azure VM 실기 시험(Stage 1~3) 합격 기준 대기 중"
+      : "리뷰 증적 대기 중",
+    meta: evidenceDir ? `독립 리뷰 · ${externalReviewItems.length}건 확인 대기` : "대기",
     ts: externalReviewItems[0]?.updated_at || null,
     task_id: null,
     task_root: null,
@@ -1161,16 +1527,16 @@ function scanSolGuild(solRoot, addendumFromBrain, nowMs) {
 
   units.push({
     id: "sol-scribe",
-    name: "증빙 서기관",
+    name: "증빙 기록원",
     role: "Evidence Bundler",
     sprite: "scribe",
     status: evidenceFileCount > 0 ? "completed" : "idle",
     active: false,
     quest_marker: effectiveAddendumPath ? "?" : "✔",
     speech: evidenceFileCount > 0
-      ? `sol_evidence_7994b87 (${evidenceFileCount}개 파일)${effectiveAddendumPath ? " + HRN-REQ-040 추가안 보관 중" : ""}`
+      ? `증빙 번들 (${evidenceFileCount}개 파일)${effectiveAddendumPath ? " + HRN-REQ-040 추가안 보관 중" : ""}`
       : "증빙 패키지 없음",
-    meta: indexFilePath ? "05_sol_minimum_bundle_index.md" : "인덱스 미탐지",
+    meta: indexFilePath ? "증빙 번들 인덱스 확인됨" : "인덱스 미탐지",
     ts: externalReviewItems[1]?.updated_at || externalReviewItems[0]?.updated_at || null,
     task_id: null,
     task_root: null,
@@ -1195,6 +1561,17 @@ function taskQuestMarker(t) {
   return "⚔";
 }
 
+function inferAnimalSprite(text, fallback = "knight_wsl") {
+  const s = String(text || "");
+  if (/system-design|시스템설계|sys\.|10_sys|spec-driven/i.test(s)) return "elephant";
+  if (/swe-requirements|아키텍처|architecture|21_swe1|22_swe2/i.test(s)) return "giraffe";
+  if (/devenv-cicd|개발기반|ci-cd|하네스|harness|portal|doxygen/i.test(s)) return "raccoon";
+  if (/build-flash|빌드|플래시|uuu\.exe/i.test(s)) return "smith_win";
+  if (/qa-verify|독립검증|uart|camera|opencv|\bsol\b|리뷰|\bjev\b/i.test(s)) return "judge";
+  if (/swe-detailed|swe-worker|\bswe\b|test-driven|m7|driver|dts|git/i.test(s)) return "knight_wsl";
+  return fallback;
+}
+
 function buildTaskUnits(tasks, defaultSprite) {
   return tasks.map((t) => {
     const firstAsg = t.assignments_summary?.[0];
@@ -1214,7 +1591,7 @@ function buildTaskUnits(tasks, defaultSprite) {
       id: `unit-${t.task_id}`,
       name: t.task_id,
       role: `${leaderSkill} · ${t.origin_label}`,
-      sprite: defaultSprite,
+      sprite: inferAnimalSprite(`${leaderSkill} ${t.objective || ""}`, defaultSprite),
       status: t.task_status,
       work_bucket: t.work_bucket,
       active: t.active_run_count > 0,
@@ -1391,12 +1768,25 @@ export function computeAllowedVillageRoots(env = process.env) {
   const solRoot = resolveSolRoot(env);
   const { winDir, wslDir } = resolvePmoConfigDirs(env);
 
+  const targetRoots = [];
+  for (const t of loadPlatformTargets(env)) {
+    if (t.enabled === false) continue;
+    targetRoots.push(t.root);
+    if (t.pmo_config_dir) targetRoots.push(t.pmo_config_dir);
+    for (const exp of expandTargetWorkspaceRoots(t)) {
+      targetRoots.push(exp.root);
+    }
+  }
+
   const rawRoots = [
+    env.HARNESS_VM_ROOT,
+    env.HARNESS_WSL_ROOT,
     env.HARNESS_TASK_ROOT,
     env.HARNESS_WINDOWS_ROOT,
     env.HARNESS_PRODUCT_ROOT,
     env.HARNESS_FALLBACK_ROOT,
     env.HARNESS_FIXTURE_ROOT,
+    ...targetRoots,
     solRoot,
     brainRoot,
     winDir,
@@ -1442,7 +1832,7 @@ export function readVillageFileSafe(filePath, allowedRoots = computeAllowedVilla
   if (!allowedMatch) {
     return {
       ok: false,
-      error: "접근 차단: 허용된 마을 하우스 디렉토리 외부 경로는 읽을 수 없습니다.",
+      error: "접근 차단: 허용된 오피스 디렉토리 외부 경로는 읽을 수 없습니다.",
     };
   }
 
@@ -1505,7 +1895,190 @@ export function readVillageFileSafe(filePath, allowedRoots = computeAllowedVilla
   }
 }
 
-export function buildVillageSnapshot({ availableTasks = [], topMandatory = null, now = new Date(), env = process.env } = {}) {
+/**
+ * Fast bounded scanner for real project `.agents/.tasks/` folders that use
+ * `task-request.yml` / `task-report.yml` / `build-run.yml` (even without `status.yml`).
+ * Caps at top 10 newest task folders so SMB scans stay fast (< 300 ms).
+ */
+function scanRealProjectTasks(rootDir, nowMs, maxTasks = 10) {
+  const out = { tasks: [], jevRecords: [], dialogues: [] };
+  if (!rootDir || isRemotePathOffline(rootDir)) return out;
+  const tasksDir = path.join(path.resolve(rootDir), ".agents", ".tasks");
+  if (!safeStat(tasksDir)?.isDirectory()) return out;
+
+  let entries = [];
+  try {
+    entries = fs.readdirSync(tasksDir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+
+  const dirNames = entries
+    .filter((e) => e.isDirectory() && !e.name.startsWith(".") && !e.name.startsWith("_"))
+    .map((e) => e.name)
+    .sort((a, b) => b.localeCompare(a))
+    .slice(0, maxTasks);
+
+  for (const tid of dirNames) {
+    const tdir = path.join(tasksDir, tid);
+    const reqPath = path.join(tdir, "task-request.yml");
+    const repPath = path.join(tdir, "task-report.yml");
+    const bldPath = path.join(tdir, "build-run.yml");
+    const req = loadYamlOptional(reqPath);
+    const rep = loadYamlOptional(repPath);
+    const bld = !req && !rep ? loadYamlOptional(bldPath) : null;
+    if (!req && !rep && !bld) continue;
+
+    const repStat = safeStat(repPath) || safeStat(reqPath) || safeStat(bldPath);
+    const tsIso = repStat ? repStat.mtime.toISOString().replace(/\.\d{3}Z$/, "Z") : new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+    const rawStatus = String(rep?.status || rep?.result || bld?.status || (req ? "in_progress" : "unknown"));
+    const isClosed = /完了|completed|pass|closed|done|ok/i.test(rawStatus);
+    const isBlocked = /保留|fail|error|block|중단/i.test(rawStatus);
+    const teamSkill = String(
+      req?.team?.skill ||
+        (typeof req?.team === "string" ? req.team : "") ||
+        rep?.team ||
+        (bld ? "build-runner" : "project-team")
+    );
+    const purpose = String(req?.purpose || rep?.purpose || rep?.summary || bld?.target || tid);
+    const recent = repStat ? nowMs - repStat.mtimeMs <= 24 * 60 * 60 * 1000 : false;
+
+    out.tasks.push({
+      task_id: tid,
+      task_root: path.resolve(rootDir),
+      team_skill: teamSkill,
+      purpose: truncateText(purpose, 110),
+      status: rawStatus,
+      is_closed: isClosed,
+      is_blocked: isBlocked,
+      recent,
+      ts: tsIso,
+      file_uri: toSafeFileUri(rep ? repPath : req ? reqPath : bldPath),
+    });
+
+    if (Array.isArray(rep?.jev_records)) {
+      for (const jr of rep.jev_records.slice(0, 4)) {
+        if (!jr || typeof jr !== "object") continue;
+        const prob = jr.probability ?? jr.confidence ?? jr.score ?? null;
+        out.jevRecords.push({
+          task_id: tid,
+          question: truncateText(String(jr.question || jr.topic || jr.id || "JEV 판정"), 80),
+          result: String(jr.result || jr.selected || jr.choice || "recorded"),
+          probability: prob !== null && prob !== undefined ? String(prob) : "-",
+          method: String(jr.method || "jev"),
+          ts: tsIso,
+          file_uri: toSafeFileUri(repPath),
+        });
+      }
+    }
+
+    if (out.dialogues.length < 6) {
+      out.dialogues.push({
+        id: `real-task-${tid}`,
+        ts: tsIso,
+        from_house: "wsl2-house",
+        to_house: isClosed ? "pmo-tower" : "pm-hall",
+        link_id: "pmo-to-wsl2",
+        speaker: `${teamSkill} (${tid.slice(0, 18)})`,
+        speaker_role: "worker",
+        kind: rep ? "task_report" : bld ? "build_run" : "task_request",
+        text: truncateText(`[${rawStatus}] ${purpose}`, 150),
+        file_uri: toSafeFileUri(rep ? repPath : req ? reqPath : bldPath),
+        task_id: tid,
+        is_live: true,
+      });
+    }
+  }
+  return out;
+}
+
+/**
+ * Lightweight local Windows workshop scanner so `windows-house` surfaces
+ * real Windows workspaces (`C:\work\*`) + running geonGraph Web Bridge status.
+ */
+function scanWindowsWorkshop(winRoot, nowMs, env = process.env) {
+  const units = [];
+  const cards = [];
+  const dialogues = [];
+  const projects = [];
+
+  if (winRoot && !isRemotePathOffline(winRoot) && safeStat(winRoot)?.isDirectory()) {
+    try {
+      const ents = fs.readdirSync(winRoot, { withFileTypes: true });
+      for (const e of ents) {
+        if (!e.isDirectory() || e.name.startsWith(".")) continue;
+        projects.push(e.name);
+        if (projects.length >= 6) break;
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const port = env.GEONGRAPH_BOARD_PORT || "4317";
+  const nowIso = new Date(nowMs).toISOString().replace(/\.\d{3}Z$/, "Z");
+  units.push({
+    id: "win-bridge-unit",
+    name: `Web Bridge :${port}`,
+    role: "Windows Local 관제 엔진",
+    sprite: "smith_win",
+    status: "running",
+    work_bucket: "in_progress",
+    active: true,
+    quest_marker: "⚔",
+    action_badge: `⚒️ Loopback :${port} LIVE`,
+    speech: `Windows 단독 무중단 가동 중 · VM 오프라인 서킷 브레이커 활성 · 로컬 프로젝트 ${projects.length}개`,
+    meta: `127.0.0.1:${port} · ${winRoot || "C:\\work"}`,
+    ts: nowIso,
+    task_id: null,
+    task_root: winRoot || null,
+  });
+
+  for (const proj of projects.slice(0, 3)) {
+    const pDir = path.join(winRoot, proj);
+    const hasGit = Boolean(safeStat(path.join(pDir, ".git")));
+    units.push({
+      id: `win-proj-${proj}`,
+      name: proj,
+      role: hasGit ? "Windows Git 프로젝트" : "Windows 로컬 폴더",
+      sprite: "smith_win",
+      status: "idle",
+      work_bucket: "in_progress",
+      active: false,
+      quest_marker: "·",
+      action_badge: hasGit ? "🌿 로컬 Git" : "📁 워크스페이스",
+      speech: `${pDir} (${hasGit ? "Git 리포지토리 연결됨" : "로컬 작업 디렉토리"})`,
+      meta: pDir,
+      ts: nowIso,
+      task_id: null,
+      task_root: pDir,
+    });
+  }
+
+  cards.push(
+    { label: "Windows Web Bridge", value: `127.0.0.1:${port}`, tone: "ok", sub: "0원 로컬 폴링 · VM 독립" },
+    { label: "로컬 워크스페이스", value: `${projects.length}개 프로젝트`, tone: "info", sub: winRoot || "C:\\work" }
+  );
+
+  dialogues.push({
+    id: "win-workshop-live",
+    ts: nowIso,
+    from_house: "windows-house",
+    to_house: "pmo-tower",
+    link_id: "pmo-to-windows",
+    speaker: `Windows 공방 (:${port})`,
+    speaker_role: "worker",
+    kind: "workshop_status",
+    text: `Windows 로컬 관제 브리지 가동 중 · ${projects.length ? `탐지 워크스페이스: ${projects.join(", ")}` : "로컬 대기"}`,
+    file_uri: winRoot ? toSafeFileUri(winRoot) : null,
+    task_id: null,
+    is_live: true,
+  });
+
+  return { units, cards, dialogues, projects };
+}
+
+export function buildVillageSnapshot({ availableTasks = [], topMandatory = null, gitStatus = null, liveRoster = null, now = new Date(), env = process.env } = {}) {
   const nowMs = now.getTime();
   const generatedAt = now.toISOString().replace(/\.\d{3}Z$/, "Z");
 
@@ -1520,12 +2093,39 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
   const solScan = scanSolGuild(solRoot, pmScan.addendumFile, nowMs);
 
   // 4. Partition tasks by house
-  const wslTasks = availableTasks.filter((t) => t.origin_kind === "wsl2_live");
+  const wslTasks = availableTasks.filter(
+    (t) => t.origin_kind === "wsl2_live" || t.origin_kind === "linux_vm_live"
+  );
+  const hasLinuxVm =
+    wslTasks.some((t) => t.origin_kind === "linux_vm_live") ||
+    Boolean(env.HARNESS_VM_ROOT) ||
+    loadPlatformTargets(env).some((t) => t.kind === "linux_vm");
   const winTasks = availableTasks.filter((t) => t.origin_kind === "windows_local");
   const trainingTasks = availableTasks.filter((t) => !t.is_live);
 
-  // 5. Build Directory Trees for WSL2 / Windows / Training houses
-  const wslRoot = env.HARNESS_TASK_ROOT ? path.resolve(env.HARNESS_TASK_ROOT) : null;
+  // 5. Build Directory Trees for Linux VM / WSL2 / Windows / Training houses
+  const firstRemoteTarget = loadPlatformTargets(env).find(
+    (t) => t.kind === "linux_vm" || t.kind === "wsl2"
+  );
+  const wslRoot = env.HARNESS_VM_ROOT
+    ? path.resolve(env.HARNESS_VM_ROOT)
+    : env.HARNESS_TASK_ROOT
+      ? path.resolve(env.HARNESS_TASK_ROOT)
+      : firstRemoteTarget
+        ? path.resolve(firstRemoteTarget.root)
+        : null;
+
+  // P0-1: Multi-format real project `.agents/.tasks/` + JEV harvester (fast bounded top-10)
+  const realProjectScan = scanRealProjectTasks(wslRoot, nowMs, 10);
+
+  // P0-2: Live Git status summary (from git-status.mjs / PMO snapshot)
+  const hasLiveGit = Boolean(gitStatus?.ok && gitStatus.source_mode === "live" && Array.isArray(gitStatus.repositories));
+  const gitRepos = hasLiveGit ? gitStatus.repositories : [];
+  const gitTotal = gitRepos.length;
+  const gitClean = gitRepos.filter((r) => r.tree_state === "clean").length;
+  const gitDirty = gitRepos.filter((r) => r.tree_state === "dirty" || r.tree_state === "conflict").length;
+  const gitFpShort = gitStatus?.commit_fingerprint ? String(gitStatus.commit_fingerprint).slice(0, 8) : null;
+
   const wslTree = [];
   if (wslRoot) {
     const wslTasksDir = path.join(wslRoot, ".agents", ".tasks");
@@ -1588,8 +2188,369 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
   }
 
   const wslUnits = buildTaskUnits(wslTasks, "knight_wsl");
+  const extraDialogues = [];
+
+  // Enrich wsl2-house with live 12-repo Git status unit & real project task units
+  if (hasLiveGit) {
+    const dirtyNames = gitRepos
+      .filter((r) => r.tree_state !== "clean")
+      .slice(0, 3)
+      .map((r) => `${r.name}(${r.dirty_count || r.tree_state})`)
+      .join(", ");
+    wslUnits.unshift({
+      id: "wsl-live-git",
+      name: `Git · ${gitTotal}개 리포`,
+      role: gitStatus.active_branch || "git-status",
+      sprite: "knight_wsl",
+      status: gitDirty > 0 ? "verifying" : "completed",
+      work_bucket: gitDirty > 0 ? "needs_review" : "closed",
+      active: true,
+      quest_marker: gitDirty > 0 ? "?" : "✔",
+      action_badge: `🌿 clean ${gitClean}/${gitTotal}${gitDirty > 0 ? ` · dirty ${gitDirty}` : ""}`,
+      speech: dirtyNames
+        ? `미커밋 감지: ${dirtyNames} · #${gitFpShort || "-"}`
+        : `전 ${gitTotal}개 리포지토리 clean · #${gitFpShort || "-"} (${gitStatus.checked_at || ""})`,
+      meta: `${gitStatus.refresh_trigger || "live"} · ${gitStatus.checked_at || "-"}`,
+      ts: gitStatus.checked_at_utc || generatedAt,
+      task_id: null,
+      task_root: gitStatus.repo_root || wslRoot,
+    });
+    // Also surface notable dirty / unsynced / recently committed repos as live units
+    const notableRepos = [
+      ...gitRepos.filter((r) => r.tree_state !== "clean"),
+      ...gitRepos.filter((r) => r.tree_state === "clean" && !r.origin_synced),
+      ...gitRepos.filter((r) => r.tree_state === "clean" && r.origin_synced),
+    ].slice(0, 3);
+    for (const rp of notableRepos) {
+      const isDirty = rp.tree_state !== "clean";
+      wslUnits.push({
+        id: `wsl-repo-${rp.name.replace(/[^a-zA-Z0-9_-]/g, "_")}`,
+        name: rp.name,
+        role: `${rp.group || "repo"} · ${rp.branch_rev || "-"}`,
+        sprite: "knight_wsl",
+        status: isDirty ? "verifying" : "completed",
+        work_bucket: isDirty ? "needs_review" : "closed",
+        active: isDirty,
+        quest_marker: isDirty ? "?" : "✔",
+        action_badge: isDirty
+          ? `📝 dirty (${rp.dirty_count || 1}건)`
+          : rp.origin_synced
+            ? "✅ clean (=origin)"
+            : "⬆️ 미푸시 커밋",
+        speech: rp.note || `${rp.branch || ""} @ ${rp.branch_rev || ""}`,
+        meta: `HEAD ${rp.branch_rev || "-"} · main ${rp.main_rev || "-"}${rp.origin_synced ? " · origin 일치" : " · origin 미동기"}`,
+        ts: rp.commit_ts || gitStatus.checked_at_utc || generatedAt,
+        task_id: null,
+        task_root: gitStatus.repo_root || wslRoot,
+      });
+    }
+    extraDialogues.push({
+      id: `git-live-${gitFpShort || "now"}`,
+      ts: gitStatus.checked_at_utc || generatedAt,
+      from_house: "wsl2-house",
+      to_house: "pmo-tower",
+      link_id: "pmo-to-wsl2",
+      speaker: `Git 감시 (${gitTotal}개 리포)`,
+      speaker_role: "pmo",
+      kind: gitStatus.refresh_trigger || "git_status",
+      text: `${gitStatus.overall_summary || `clean ${gitClean}/${gitTotal}`} (#${gitFpShort || "-"})`,
+      file_uri: gitStatus.pmo_snapshot_path ? toSafeFileUri(gitStatus.pmo_snapshot_path) : null,
+      task_id: null,
+      is_live: true,
+    });
+  }
+
+  const seenTaskIds = new Set(wslUnits.map((u) => u.task_id).filter(Boolean));
+  for (const rt of realProjectScan.tasks.slice(0, 5)) {
+    if (seenTaskIds.has(rt.task_id)) continue;
+    seenTaskIds.add(rt.task_id);
+    wslUnits.push({
+      id: `real-${rt.task_id}`,
+      name: rt.task_id,
+      role: rt.team_skill,
+      sprite: inferAnimalSprite(`${rt.team_skill} ${rt.purpose || ""}`, "knight_wsl"),
+      status: rt.is_closed ? "completed" : rt.is_blocked ? "escalated" : "running",
+      work_bucket: rt.is_closed ? "closed" : rt.is_blocked ? "needs_review" : "in_progress",
+      active: !rt.is_closed && rt.recent,
+      quest_marker: rt.is_blocked ? "!" : rt.is_closed ? "✔" : "⚔",
+      action_badge: rt.is_closed ? "✅ 완료 보고" : rt.is_blocked ? "⚠️ 보류/확인" : "⚔ 실전 진행",
+      speech: rt.purpose,
+      meta: `${rt.status} · ${rt.team_skill}`,
+      ts: rt.ts,
+      task_id: null,
+      task_root: rt.task_root,
+    });
+  }
+
+  // Enrich windows-house with live Windows workshop units when winTasks is empty
   const winUnits = buildTaskUnits(winTasks, "smith_win");
+  const winWorkshop = scanWindowsWorkshop(winRoot, nowMs, env);
+  if (winUnits.length === 0) {
+    winUnits.push(...winWorkshop.units);
+    extraDialogues.push(...winWorkshop.dialogues);
+  }
+
+  // Enrich sol-guild with real harvested JEV verdicts when external sol/ folder is absent
+  const solUnits = solScan.units.slice();
+  const realJevRecords = realProjectScan.jevRecords.slice();
+  if (solScan.externalReviewItems.length === 0 && realJevRecords.length === 0) {
+    // Harvest recent JEV / PASS verification summaries from PM & subagent sessions
+    for (const u of pmScan.units) {
+      const txt = String(u.speech || "");
+      if (/JEV|PASS|ensemble|unanimous|검증|테스트/i.test(txt)) {
+        realJevRecords.push({
+          task_id: u.name,
+          question: truncateText(txt, 86),
+          result: /PASS|unanimous/i.test(txt) ? "PASS" : "recorded",
+          probability: /3\/3/.test(txt) ? "3/3 (1.0)" : "verified",
+          method: /ensemble/i.test(txt) ? "ensemble" : "session",
+          ts: u.ts || generatedAt,
+          file_uri: pmScan.pmSessionDir ? toSafeFileUri(pmScan.pmSessionDir) : null,
+        });
+      }
+    }
+  }
+  if (solScan.externalReviewItems.length === 0 && realJevRecords.length > 0) {
+    solUnits.length = 0;
+    const latestJev = realJevRecords[0];
+    solUnits.push({
+      id: "sol-judge-jev",
+      name: "QA · JEV 리뷰어",
+      role: "독립 판정 · 확률 검증기",
+      sprite: "judge",
+      status: "completed",
+      active: true,
+      quest_marker: "✔",
+      action_badge: `⚖️ JEV ${realJevRecords.length}건 판정`,
+      speech: `최근 JEV: ${latestJev.question} → ${latestJev.result} (${latestJev.probability})`,
+      meta: `${realJevRecords.length}건 실전 JEV 증적 수집됨`,
+      ts: latestJev.ts,
+      task_id: null,
+      task_root: wslRoot,
+    });
+    for (const jr of realJevRecords.slice(1, 4)) {
+      solUnits.push({
+        id: `jev-${jr.task_id}-${jr.result}`,
+        name: jr.task_id.slice(0, 18),
+        role: `JEV (${jr.method})`,
+        sprite: "scribe",
+        status: "completed",
+        active: false,
+        quest_marker: "✔",
+        action_badge: `📊 ${jr.result} (${jr.probability})`,
+        speech: jr.question,
+        meta: `결과=${jr.result} · 확률=${jr.probability}`,
+        ts: jr.ts,
+        task_id: null,
+        task_root: wslRoot,
+      });
+    }
+    extraDialogues.push({
+      id: `jev-verdict-${latestJev.task_id}`,
+      ts: latestJev.ts,
+      from_house: "sol-guild",
+      to_house: "pm-hall",
+      link_id: "sol-to-pm",
+      speaker: "QA · JEV 리뷰어",
+      speaker_role: "reviewer",
+      kind: "jev_verdict",
+      text: `${latestJev.task_id}: ${latestJev.question} → ${latestJev.result} (p=${latestJev.probability})`,
+      file_uri: latestJev.file_uri,
+      task_id: latestJev.task_id,
+      is_live: true,
+    });
+    extraDialogues.push({
+      id: `jev-submit-${latestJev.task_id}`,
+      ts: latestJev.ts,
+      from_house: "wsl2-house",
+      to_house: "sol-guild",
+      link_id: "wsl2-to-sol",
+      speaker: "실전 태스크 보고",
+      speaker_role: "scribe",
+      kind: "jev_record",
+      text: `${realJevRecords.length}건의 task-report.yml JEV 판정 기록 동기화 완료`,
+      file_uri: latestJev.file_uri,
+      task_id: latestJev.task_id,
+      is_live: true,
+    });
+  }
+
   const trainingUnits = buildTaskUnits(trainingTasks, "dummy");
+
+  // Map real liveRoster.teams into actual named resident units (when not already represented)
+  const rosterTeams = Array.isArray(liveRoster?.teams) ? liveRoster.teams : [];
+  const sweTeam = rosterTeams.find((t) => t?.id === "swe-worker" || t?.id === "swe-detailed-design-unit-team") || null;
+  const sysDesignTeam = rosterTeams.find((t) => t?.id === "system-design-team") || null;
+  const sweArchTeam = rosterTeams.find((t) => t?.id === "swe-requirements-architecture-team") || null;
+  const devInfraTeam = rosterTeams.find((t) => t?.id === "devenv-cicd-automation") || null;
+  const buildTeam = rosterTeams.find((t) => t?.id === "build-flash-worker") || null;
+  const qaTeam = rosterTeams.find((t) => t?.id === "qa-verify-worker") || null;
+
+  // Place 🦝 개발기반팀 (devenv-cicd-automation) explicitly in Central Hub pmo-tower bridging Linux & Windows
+  const devInfraActive = Boolean(
+    hasLiveGit ||
+      pmoScan.pmoHeartbeats.linux_vm.status === "running" ||
+      pmoScan.pmoHeartbeats.windows.status === "running"
+  );
+  pmoScan.units.push({
+    id: "devinfra-cicd",
+    name: "개발기반팀",
+    role: devInfraTeam?.name
+      ? `devenv-cicd-automation · ${devInfraTeam.model || "gpt-6-luna"}`
+      : "devenv-cicd-automation · CI/CD·하네스",
+    sprite: "raccoon",
+    status: hasLiveGit ? (gitDirty > 0 ? "verifying" : "running") : devInfraActive ? "running" : "ready",
+    work_bucket: hasLiveGit && gitDirty > 0 ? "needs_review" : "in_progress",
+    active: devInfraActive,
+    quest_marker: hasLiveGit && gitDirty > 0 ? "?" : devInfraActive ? "⚔" : "·",
+    action_badge: hasLiveGit
+      ? `🦝 Git·CI #${gitFpShort || "live"}`
+      : "🦝 CI/CD·하네스",
+    speech: hasLiveGit
+      ? `Dual-OS 커밋감시·CI/CD 가동 중 · Git ${gitClean}/${gitTotal} clean${gitDirty > 0 ? ` · dirty ${gitDirty}` : ""} · 플러그인 브리지`
+      : devInfraTeam?.responsibilities?.[0] ||
+        "CI/CD · AI 하네스 · Git 인프라 · Doxygen 포털 · Dual-OS 브리지 관리 중",
+    meta: `devenv-cicd-automation · ${hasLiveGit ? gitStatus.active_branch || "git-watch" : "ci-cd-and-automation"}${
+      Array.isArray(devInfraTeam?.skills) && devInfraTeam.skills.length
+        ? ` · ${devInfraTeam.skills.slice(0, 3).join(", ")}`
+        : ""
+    }`,
+    ts: hasLiveGit ? (gitStatus.checked_at_utc || generatedAt) : generatedAt,
+    task_id: null,
+    task_root: wslRoot || winRoot || null,
+  });
+
+  if (sweArchTeam && !wslUnits.some((u) => u.id === "roster-swe-arch")) {
+    wslUnits.unshift({
+      id: "roster-swe-arch",
+      name: "SWE 아키텍처",
+      role: "swe-requirements-architecture-team",
+      sprite: "giraffe",
+      status: wslTasks.some((t) => t.active_run_count > 0) ? "running" : "ready",
+      work_bucket: "in_progress",
+      active: Boolean(wslTasks.some((t) => t.active_run_count > 0)),
+      quest_marker: "·",
+      action_badge: "🦒 SWE 아키",
+      speech: truncateText(
+        sweArchTeam.responsibilities?.[0] || "SWE.1 요구사항 · SWE.2 아키텍처 경계 설계",
+        130
+      ),
+      meta: `${sweArchTeam.name || "SWE Architecture Team"} · model=${sweArchTeam.model || "inherit"}`,
+      ts: generatedAt,
+      task_id: null,
+      task_root: wslRoot,
+    });
+  }
+
+  if (sysDesignTeam && !wslUnits.some((u) => u.id === "roster-system-design")) {
+    wslUnits.unshift({
+      id: "roster-system-design",
+      name: "시스템설계",
+      role: "system-design-team",
+      sprite: "elephant",
+      status: wslTasks.some((t) => t.active_run_count > 0) ? "running" : "ready",
+      work_bucket: "in_progress",
+      active: Boolean(wslTasks.some((t) => t.active_run_count > 0)),
+      quest_marker: "·",
+      action_badge: "🐘 시스템설계",
+      speech: truncateText(
+        sysDesignTeam.responsibilities?.[0] || "SYS.1~5 시스템 요구·아키텍처 사양 정합성",
+        130
+      ),
+      meta: `${sysDesignTeam.name || "System Design Team"} · model=${sysDesignTeam.model || "inherit"}`,
+      ts: generatedAt,
+      task_id: null,
+      task_root: wslRoot,
+    });
+  }
+
+  if (sweTeam && !wslUnits.some((u) => u.id === "roster-swe-worker" || u.name === "SWE 팀")) {
+    wslUnits.unshift({
+      id: "roster-swe-worker",
+      name: "SWE 팀",
+      role: "M7/Linux 드라이버·DTS",
+      sprite: "knight_wsl",
+      status: gitDirty > 0 || wslTasks.some((t) => t.active_run_count > 0) ? "running" : "ready",
+      work_bucket: gitDirty > 0 ? "needs_review" : "in_progress",
+      active: Boolean(gitDirty > 0 || wslTasks.some((t) => t.active_run_count > 0)),
+      quest_marker: gitDirty > 0 ? "⚔" : "·",
+      action_badge: "💻 SWE",
+      speech: truncateText(
+        sweTeam.responsibilities?.[0] || "M7 FreeRTOS 펌웨어 및 Linux 드라이버·DTS 구현",
+        130
+      ),
+      meta: `${sweTeam.name || "SWE Dedicated Engineer"} · model=${sweTeam.model || "inherit"}${
+        Array.isArray(sweTeam.skills) && sweTeam.skills.length
+          ? ` · ${sweTeam.skills.slice(0, 3).join(", ")}`
+          : ""
+      }`,
+      ts: generatedAt,
+      task_id: null,
+      task_root: wslRoot,
+    });
+  }
+
+  if (buildTeam && !winUnits.some((u) => u.id === "roster-build-flash-worker" || u.name === "빌드·플래시")) {
+    winUnits.unshift({
+      id: "roster-build-flash-worker",
+      name: "빌드·플래시",
+      role: "Ninja/uuu.exe 전담",
+      sprite: "smith_win",
+      status: winTasks.some((t) => t.active_run_count > 0) ? "running" : "ready",
+      work_bucket: "in_progress",
+      active: Boolean(winTasks.some((t) => t.active_run_count > 0)),
+      quest_marker: winTasks.some((t) => t.active_run_count > 0) ? "⚔" : "·",
+      action_badge: "🔨 빌드·플래시",
+      speech: truncateText(
+        buildTeam.responsibilities?.[0] || "Ninja M7 단일 빌드 및 Windows pwsh uuu.exe 플래시 전담",
+        130
+      ),
+      meta: `${buildTeam.name || "Build & Flash Dedicated Worker"} · model=${buildTeam.model || "flash"}${
+        Array.isArray(buildTeam.skills) && buildTeam.skills.length
+          ? ` · ${buildTeam.skills.slice(0, 3).join(", ")}`
+          : ""
+      }`,
+      ts: generatedAt,
+      task_id: null,
+      task_root: winRoot,
+    });
+  }
+
+  if (qaTeam && !solUnits.some((u) => u.id === "roster-qa-verify-worker" || u.name === "QA·검증")) {
+    const insertIdx = solUnits.length > 0 ? 1 : 0;
+    solUnits.splice(insertIdx, 0, {
+      id: "roster-qa-verify-worker",
+      name: "QA·검증",
+      role: "UART/카메라 독립검증",
+      sprite: "judge",
+      status: solScan.externalReviewItems.length > 0 ? "verifying" : "ready",
+      work_bucket: solScan.externalReviewItems.length > 0 ? "needs_review" : "in_progress",
+      active: false,
+      quest_marker: solScan.externalReviewItems.length > 0 ? "?" : "·",
+      action_badge: "🧪 QA 검증",
+      speech: truncateText(
+        qaTeam.responsibilities?.[0] || "UART 부트 로그·레지스터 및 OpenCV 카메라 독립 검증",
+        130
+      ),
+      meta: `${qaTeam.name || "Independent Verification & QA Worker"} · model=${qaTeam.model || "flash"}${
+        Array.isArray(qaTeam.skills) && qaTeam.skills.length
+          ? ` · ${qaTeam.skills.slice(0, 3).join(", ")}`
+          : ""
+      }`,
+      ts: generatedAt,
+      task_id: null,
+      task_root: solScan.solRoot || wslRoot,
+    });
+  }
+
+  const wslTeamTag = hasLiveGit
+    ? `SWE 개발 · Git ${gitTotal}리포`
+    : sweTeam
+      ? `SWE 개발 · ${sweTeam.model || "inherit"}`
+      : "SWE 개발 · M7/Linux";
+  const winPort = env.GEONGRAPH_BOARD_PORT || "4317";
+  const winTeamTag = `빌드·플래시 · Win :${winPort}`;
+  const solTeamTag = "QA·독립검증 · JEV";
 
   const countByBucket = (list) => ({
     needs_review: list.filter((t) => t.work_bucket === "needs_review").length,
@@ -1597,20 +2558,75 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
     closed: list.filter((t) => t.work_bucket === "closed").length,
   });
 
+  // OpenUI-style structured per-house telemetry cards
+  const pmCards = [
+    {
+      label: "PM 컨텍스트 헬스",
+      value: `${topMandatory?.pm_health?.level || "unknown"} (${topMandatory?.pm_health?.step_count ?? 0} steps)`,
+      tone: topMandatory?.pm_health?.level === "critical" ? "err" : topMandatory?.pm_health?.level === "warn" ? "warn" : "ok",
+      sub: `${topMandatory?.pm_health?.size_kb ?? 0} KB · ~${topMandatory?.pm_health?.estimated_tokens ?? 0} tok`,
+    },
+    {
+      label: "활성 에이전트",
+      value: `${pmScan.units.filter((u) => u.active).length} / ${pmScan.units.length} LIVE`,
+      tone: "info",
+      sub: pmScan.units[0]?.action_badge || "감시 중",
+    },
+  ];
+  const pmoCards = [
+    {
+      label: "Linux VM PMO",
+      value: pmoScan.pmoHeartbeats.linux_vm.status,
+      tone: pmoScan.pmoHeartbeats.linux_vm.status === "running" ? "ok" : "warn",
+      sub: pmoScan.pmoHeartbeats.linux_vm.reason || "하트비트 대기",
+    },
+    {
+      label: "개발기반팀 (CI/CD·하네스)",
+      value: hasLiveGit ? `#${gitFpShort || "-"} (${gitStatus.refresh_trigger || "live"})` : "Dual-OS 브리지",
+      tone: hasLiveGit ? (gitDirty > 0 ? "warn" : "ok") : "info",
+      sub: hasLiveGit ? `${gitClean}/${gitTotal} clean · ${gitStatus.checked_at || ""}` : "devenv-cicd-automation · 5초 감시",
+    },
+  ];
+  const wslCards = [
+    {
+      label: "멀티 리포 Git 정합",
+      value: hasLiveGit ? `clean ${gitClean}/${gitTotal} (dirty ${gitDirty})` : "미조회 (Git 탭에서 읽기)",
+      tone: hasLiveGit ? (gitDirty > 0 ? "warn" : "ok") : "info",
+      sub: hasLiveGit ? `${gitStatus.active_branch || "-"} · #${gitFpShort || "-"}` : "커밋 발생 시 자동 갱신",
+    },
+    {
+      label: "최근 실전 태스크",
+      value: `${realProjectScan.tasks.length + wslTasks.length}건 탐지`,
+      tone: "info",
+      sub: realProjectScan.tasks[0] ? `최신: ${realProjectScan.tasks[0].task_id}` : "대기 중",
+    },
+  ];
+  const solCards = solScan.externalReviewItems.length > 0
+    ? [
+        { label: "외부 확인 대기", value: `${solScan.externalReviewItems.length}건`, tone: "warn", sub: "조건부 Go · 실기 시험 대기" },
+      ]
+    : [
+        { label: "수집된 JEV 판정", value: `${realJevRecords.length}건`, tone: realJevRecords.length > 0 ? "ok" : "info", sub: realJevRecords[0] ? `${realJevRecords[0].result} (${realJevRecords[0].probability})` : "최근 task-report 스캔" },
+      ];
+
   const houses = [
     {
       id: "pm-hall",
-      name: "PM 본부 성채",
-      subtitle: "Antigravity PM · 서브에이전트 정찰대",
-      icon: "🏰",
+      name: "PM 지휘본부",
+      team_tag: "PM 총괄 · 서브에이전트",
+      display_subtitle: "Antigravity PM · 서브에이전트 오피스",
+      subtitle: "Antigravity PM · 서브에이전트 오피스",
+      icon: "🦁",
       theme_color: "#f5b841",
       roof_color: "#c98b1e",
       is_live: true,
-      pos: { x: 450, y: 92 },
+      pos: { x: 680, y: 135 },
       root_path: pmScan.pmSessionDir,
       root_file_uri: toSafeFileUri(pmScan.pmSessionDir),
       quest_marker: summarizeHouseQuestMarker(pmScan.units),
-      status_summary: `PM 헬스 ${topMandatory?.pm_health?.level || "unknown"} · 정찰병 ${Math.max(0, pmScan.units.length - 1)}명`,
+      action_badge: pmScan.units[0]?.action_badge || "🧭 감시 중",
+      status_summary: `PM 헬스 ${topMandatory?.pm_health?.level || "unknown"} · 활성 ${pmScan.units.filter((u) => u.active).length}/${pmScan.units.length}명`,
+      telemetry_cards: pmCards,
       counts: {
         units: pmScan.units.length,
         needs_review: topMandatory?.pm_health?.level === "warn" || topMandatory?.pm_health?.level === "critical" ? 1 : 0,
@@ -1624,16 +2640,20 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
     {
       id: "pmo-tower",
       name: "PMO 관제탑",
-      subtitle: "Dual-OS 단일 Writer (WSL2 · Windows)",
-      icon: "🗼",
+      team_tag: "🦉 PMO 단일Writer · 🦝 개발기반팀",
+      display_subtitle: "Dual-OS PMO 관제 · 개발기반팀 (devenv-cicd-automation · CI/CD·하네스)",
+      subtitle: "Dual-OS PMO 관제 · 개발기반팀 (CI/CD·하네스·Git)",
+      icon: "🦉",
       theme_color: "#58a6ff",
       roof_color: "#1f6feb",
       is_live: true,
-      pos: { x: 450, y: 274 },
+      pos: { x: 680, y: 425 },
       root_path: pmoScan.winDir || pmoScan.wslDir || null,
       root_file_uri: toSafeFileUri(pmoScan.winDir || pmoScan.wslDir),
       quest_marker: summarizeHouseQuestMarker(pmoScan.units),
-      status_summary: `가동 경비대 ${pmoScan.units.filter((u) => u.active).length}/2 · 대기 inbox ${pmoScan.pendingInboxCount}건`,
+      action_badge: hasLiveGit ? `🦝 CI·커밋감시 #${gitFpShort || "-"}` : `🦉 VM=${pmoScan.pmoHeartbeats.linux_vm.status}`,
+      status_summary: `VM=${pmoScan.pmoHeartbeats.linux_vm.status} · Win=${pmoScan.pmoHeartbeats.windows.status} · 개발기반 ${devInfraActive ? "LIVE" : "대기"}`,
+      telemetry_cards: pmoCards,
       counts: {
         units: pmoScan.units.length,
         needs_review: pmoScan.pendingInboxCount,
@@ -1646,17 +2666,27 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
     },
     {
       id: "wsl2-house",
-      name: "WSL2 하네스 팀",
-      subtitle: "Ubuntu-24.04 Live 워커 & Gate 3",
-      icon: "🏠",
+      name: hasLinuxVm ? "Linux VM · WSL2 하네스 팀" : "WSL2 하네스 팀",
+      team_tag: wslTeamTag,
+      display_subtitle: sweTeam
+        ? `${sweTeam.name} (${sweTeam.model || "inherit"}) · ${wslTeamTag}`
+        : wslTeamTag,
+      subtitle: hasLinuxVm ? `SWE 개발 · Dev Server / WSL2 · Git ${gitTotal || 12}리포` : "SWE 개발 · Ubuntu-24.04 Live 워커 & Gate 3",
+      icon: "🦫",
       theme_color: "#3fb950",
       roof_color: "#238636",
       is_live: true,
-      pos: { x: 162, y: 274 },
+      pos: { x: 216, y: 330 },
       root_path: wslRoot,
       root_file_uri: toSafeFileUri(wslRoot),
       quest_marker: summarizeHouseQuestMarker(wslUnits),
-      status_summary: `태스크 ${wslTasks.length}건 · 확인필요 ${countByBucket(wslTasks).needs_review} · 종료 ${countByBucket(wslTasks).closed}`,
+      action_badge: hasLiveGit
+        ? `🌿 ${gitClean}/${gitTotal} clean${gitDirty > 0 ? ` · ${gitDirty} dirty` : ""}`
+        : `📋 실전 ${realProjectScan.tasks.length + wslTasks.length}건`,
+      status_summary: hasLiveGit
+        ? `Git clean ${gitClean}/${gitTotal} (dirty ${gitDirty}) · 실전 태스크 ${realProjectScan.tasks.length + wslTasks.length}건`
+        : `태스크 ${wslTasks.length + realProjectScan.tasks.length}건 · 확인필요 ${countByBucket(wslTasks).needs_review} · 종료 ${countByBucket(wslTasks).closed}`,
+      telemetry_cards: wslCards,
       counts: {
         units: wslUnits.length,
         ...countByBucket(wslTasks),
@@ -1668,16 +2698,24 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
     {
       id: "windows-house",
       name: "Windows 로컬 공방",
-      subtitle: "Pure-Local Windows 실행 & 스모크",
-      icon: "⚒️",
+      team_tag: winTeamTag,
+      display_subtitle: buildTeam
+        ? `${buildTeam.name} (${buildTeam.model || "flash"}) · Win :${winPort}`
+        : winTeamTag,
+      subtitle: `빌드·플래시 전담 · Pure-Local Windows · Web Bridge :${winPort}`,
+      icon: "🐻",
       theme_color: "#39c5cf",
       roof_color: "#1b7c83",
       is_live: true,
-      pos: { x: 738, y: 274 },
+      pos: { x: 1144, y: 330 },
       root_path: winRoot,
       root_file_uri: toSafeFileUri(winRoot),
       quest_marker: summarizeHouseQuestMarker(winUnits),
-      status_summary: `태스크 ${winTasks.length}건 · 확인필요 ${countByBucket(winTasks).needs_review} · 종료 ${countByBucket(winTasks).closed}`,
+      action_badge: winUnits[0]?.action_badge || "⚒️ 로컬 가동",
+      status_summary: winTasks.length > 0
+        ? `태스크 ${winTasks.length}건 · 확인필요 ${countByBucket(winTasks).needs_review} · 종료 ${countByBucket(winTasks).closed}`
+        : `Web Bridge :${winPort} LIVE · 로컬 프로젝트 ${winWorkshop.projects.length}개`,
+      telemetry_cards: winWorkshop.cards,
       counts: {
         units: winUnits.length,
         ...countByBucket(winTasks),
@@ -1688,41 +2726,59 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
     },
     {
       id: "sol-guild",
-      name: "Sol · 리뷰 길드",
-      subtitle: "외부 판정 · 증빙 번들 · 설계 추가안",
-      icon: "📜",
+      name: "QA · 독립 리뷰 랩",
+      team_tag: solTeamTag,
+      display_subtitle: qaTeam
+        ? `${qaTeam.name} (${qaTeam.model || "flash"}) · JEV·독립검증`
+        : solTeamTag,
+      subtitle: "QA·독립검증 · JEV 판정 · 증빙 번들",
+      icon: "🦅",
       theme_color: "#bc8cff",
       roof_color: "#6e40c9",
       is_live: true,
-      pos: { x: 450, y: 458 },
-      root_path: solScan.solRoot,
-      root_file_uri: toSafeFileUri(solScan.solRoot),
-      quest_marker: summarizeHouseQuestMarker(solScan.units, solScan.externalReviewItems),
-      status_summary: `외부 확인 대기 ${solScan.externalReviewItems.length}건 · 7994b87 조건부 Go`,
+      pos: { x: 216, y: 575 },
+      root_path: solScan.solRoot || wslRoot,
+      root_file_uri: toSafeFileUri(solScan.solRoot || wslRoot),
+      quest_marker: summarizeHouseQuestMarker(solUnits, solScan.externalReviewItems),
+      action_badge: solScan.externalReviewItems.length > 0
+        ? `📜 확인 대기 ${solScan.externalReviewItems.length}건`
+        : realJevRecords.length > 0
+          ? `⚖️ JEV ${realJevRecords.length}건 수집`
+          : "📜 리뷰 대기",
+      status_summary: solScan.externalReviewItems.length > 0
+        ? `외부 확인 대기 ${solScan.externalReviewItems.length}건 · 조건부 Go`
+        : realJevRecords.length > 0
+          ? `실전 JEV 판정 ${realJevRecords.length}건 · 최근 ${realJevRecords[0].result} (${realJevRecords[0].probability})`
+          : "JEV · 독립 리뷰 증적 대기 중",
+      telemetry_cards: solCards,
       counts: {
-        units: solScan.units.length,
+        units: solUnits.length,
         needs_review: solScan.externalReviewItems.length,
         in_progress: 0,
-        closed: 0,
+        closed: realJevRecords.length,
       },
-      units: solScan.units,
+      units: solUnits,
       task_ids: [],
       external_items: solScan.externalReviewItems,
       directory_tree: solScan.treeNodes,
     },
     {
       id: "training-hut",
-      name: "훈련장 오두막",
+      name: "훈련 · 샌드박스 라운지",
+      team_tag: "Demo · Fixture 훈련장",
+      display_subtitle: "Demo Fallback · WSL2 Fixture (비실전)",
       subtitle: "Demo Fallback · WSL2 Fixture (비실전)",
-      icon: "🏕️",
+      icon: "🐱",
       theme_color: "#d29922",
       roof_color: "#9e6a03",
       is_live: false,
-      pos: { x: 752, y: 462 },
+      pos: { x: 1144, y: 575 },
       root_path: env.HARNESS_FALLBACK_ROOT || env.HARNESS_FIXTURE_ROOT || null,
       root_file_uri: toSafeFileUri(env.HARNESS_FALLBACK_ROOT || env.HARNESS_FIXTURE_ROOT),
       quest_marker: summarizeHouseQuestMarker(trainingUnits),
+      action_badge: `🏕️ Fixture ${trainingTasks.length}건`,
       status_summary: `훈련 태스크 ${trainingTasks.length}건 (Live 필터 시 분리)`,
+      telemetry_cards: [],
       counts: {
         units: trainingUnits.length,
         ...countByBucket(trainingTasks),
@@ -1735,7 +2791,13 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
 
   // 6. Unified Dialogues
   const taskDialogues = collectTaskDialogues(availableTasks);
-  const allDialogues = [...pmScan.dialogues, ...solScan.dialogues, ...taskDialogues];
+  const allDialogues = [
+    ...pmScan.dialogues,
+    ...solScan.dialogues,
+    ...realProjectScan.dialogues,
+    ...extraDialogues,
+    ...taskDialogues,
+  ];
   allDialogues.sort((a, b) => String(b.ts || "").localeCompare(String(a.ts || "")));
   const boundedDialogues = allDialogues.slice(0, MAX_DIALOGUES);
 
@@ -1759,7 +2821,7 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
       channel: "invoke_subagent / send_message",
       protocol_files: ["brain/*/transcript.jsonl"],
       rule_kind: "allowed",
-      summary: "PM 컨텍스트 경량화를 위한 서브에이전트 정찰·검증·빌드 위임 채널",
+      summary: "PM 컨텍스트 경량화를 위한 서브에이전트 분석·검증·빌드 위임 채널",
     },
     {
       id: "pmo-to-wsl2",
@@ -1786,10 +2848,10 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
       from_house: "wsl2-house",
       to_house: "sol-guild",
       direction: "one_way",
-      channel: "sol 증빙 번들",
-      protocol_files: ["sol/sol_evidence_7994b87/", "evidence/gate3-*.json", "01_diff_*.diff"],
+      channel: "QA 증빙 제출",
+      protocol_files: ["evidence/gate3-*.json", "task-report.yml", "01_diff_*.diff"],
       rule_kind: "allowed",
-      summary: "WSL2 하네스 팀이 회귀 로그·Diff·Gate 3 원본 증빙을 Sol 리뷰 길드에 제출",
+      summary: "Linux VM · WSL2 하네스 팀이 회귀 로그·Diff·Gate 3 원본 증빙을 QA · 독립 리뷰 랩에 제출",
     },
     {
       id: "windows-to-sol",
@@ -1797,19 +2859,19 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
       to_house: "sol-guild",
       direction: "one_way",
       channel: "Win 스모크 증빙",
-      protocol_files: ["evidence/gate3-*.json", "sol/win-smoke/"],
+      protocol_files: ["evidence/gate3-*.json", "smoke-test.mjs"],
       rule_kind: "allowed",
-      summary: "Windows 로컬 공방이 pure-local 스모크 결과와 Gate 3 증빙을 Sol 길드에 보고",
+      summary: "Windows 로컬 공방이 pure-local 스모크 결과와 Gate 3 증빙을 QA · 독립 리뷰 랩에 보고",
     },
     {
       id: "sol-to-pm",
       from_house: "sol-guild",
       to_house: "pm-hall",
       direction: "one_way",
-      channel: "Sol 재판정 피드백",
-      protocol_files: ["04_sol_upload_summary_7994b87.md", "05_sol_minimum_bundle_index.md", "pm_governance_design_addendum.md"],
+      channel: "QA·JEV 판정 보고",
+      protocol_files: ["task-report.yml (jev_records)", "pm_governance_design_addendum.md"],
       rule_kind: "allowed",
-      summary: "Sol 리뷰 길드가 Go / 조건부 Go / Hold 판정과 합격 기준을 PM 본부에 전달",
+      summary: "QA · 독립 리뷰 랩이 Go / 조건부 Go / Hold 판정과 합격 기준을 PM 지휘본부에 전달",
     },
     {
       id: "forbidden-pm-direct",
@@ -1836,6 +2898,24 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
     };
   });
 
+  const activeLinksCount = links.filter((l) => l.active_recently).length;
+  const hud = {
+    active_agents: pmScan.units.filter((u) => u.active).length,
+    total_agents: pmScan.units.length,
+    real_tasks_count: realProjectScan.tasks.length + wslTasks.length + winTasks.length,
+    git_live: hasLiveGit,
+    git_clean: gitClean,
+    git_total: gitTotal,
+    git_dirty: gitDirty,
+    git_fp: gitFpShort,
+    git_trigger: hasLiveGit ? gitStatus.refresh_trigger || "live" : null,
+    jev_count: realJevRecords.length + solScan.externalReviewItems.length,
+    pmo_vm_status: pmoScan.pmoHeartbeats.linux_vm.status,
+    pmo_win_status: pmoScan.pmoHeartbeats.windows.status,
+    active_links: activeLinksCount,
+    total_links: links.length,
+  };
+
   const workQueue = {
     live_counts: computeQueueCounts(availableTasks, solScan.externalReviewItems, true),
     all_counts: computeQueueCounts(availableTasks, solScan.externalReviewItems, false),
@@ -1847,9 +2927,11 @@ export function buildVillageSnapshot({ availableTasks = [], topMandatory = null,
     work_queue: workQueue,
     village: {
       generated_at: generatedAt,
+      hud,
       houses,
       links,
       dialogues: boundedDialogues,
+      pmo_heartbeats: pmoScan.pmoHeartbeats,
     },
   };
 }

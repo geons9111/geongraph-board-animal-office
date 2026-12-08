@@ -1,5 +1,6 @@
 node_modules/
 mcp_config.json
+targets.json
 *.log
 .env
 .env.*

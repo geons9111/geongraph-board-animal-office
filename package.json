@@ -8,7 +8,11 @@
     "build": "node scripts/build-ui.mjs",
     "smoke": "node server/smoke-test.mjs",
     "test:village": "node server/village-test.mjs",
-    "test": "node server/smoke-test.mjs && node server/village-test.mjs",
+    "test:targets": "node server/targets-test.mjs",
+    "test:req041-046": "node server/req-041-046-test.mjs",
+    "test:git-status": "node server/git-status-test.mjs",
+    "test:command-center": "node server/command-center-test.mjs",
+    "test": "node server/smoke-test.mjs && node server/village-test.mjs && node server/targets-test.mjs && node server/req-041-046-test.mjs && node server/git-status-test.mjs && node server/command-center-test.mjs",
     "serve:web": "node server/web-bridge.mjs"
   },
   "dependencies": {

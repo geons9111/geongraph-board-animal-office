@@ -14,10 +14,37 @@ const ROOT = path.resolve(__dirname, "..");
 
 const entryTs = path.join(ROOT, "ui", "src", "main.ts");
 const stylesCss = path.join(ROOT, "ui", "src", "styles.css");
+const wikiDir = path.join(ROOT, "wiki");
 const distDir = path.join(ROOT, "dist");
 const outHtml = path.join(distDir, "app.html");
 
+function loadWikiPages() {
+  const pages = [];
+  if (fs.existsSync(wikiDir)) {
+    const order = ["Operations-Commands.md", "Home.md"];
+    const files = fs
+      .readdirSync(wikiDir)
+      .filter((f) => f.endsWith(".md"))
+      .sort((a, b) => {
+        const ia = order.indexOf(a);
+        const ib = order.indexOf(b);
+        if (ia !== -1 || ib !== -1) return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+        return a.localeCompare(b);
+      });
+    for (const f of files) {
+      pages.push({
+        id: f.replace(/\.md$/i, ""),
+        filename: f,
+        title: f === "Operations-Commands.md" ? "운영·관리 명령" : f === "Home.md" ? "Wiki 홈 · 구성" : f.replace(/\.md$/i, ""),
+        markdown: fs.readFileSync(path.join(wikiDir, f), "utf8"),
+      });
+    }
+  }
+  return pages;
+}
+
 async function run() {
+  const wikiPages = loadWikiPages();
   const result = await build({
     entryPoints: [entryTs],
     bundle: true,
@@ -30,6 +57,7 @@ async function run() {
     legalComments: "none",
     define: {
       "process.env.NODE_ENV": '"production"',
+      __GEONGRAPH_WIKI_PAGES__: JSON.stringify(wikiPages),
     },
   });
 
@@ -41,7 +69,7 @@ async function run() {
   const cssCode = fs.readFileSync(stylesCss, "utf8").replace(/<\/style/gi, "<\\/style");
 
   const html = `<!DOCTYPE html>
-<html lang="ko">
+<html lang="ko" data-theme="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />

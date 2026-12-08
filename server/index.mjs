@@ -10,7 +10,9 @@
  *   - App-only tool app_submit_pm_command (visibility: ["app"], append-only inbox/*.yml writer; NEVER mutates status.yml or board.yml)
  */
 import crypto from "node:crypto";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -34,6 +36,14 @@ import {
   enrichAvailableTask,
   readVillageFileSafe,
 } from "./village.mjs";
+import {
+  expandTargetWorkspaceRoots,
+  isRemotePathOffline,
+  loadPlatformTargets,
+  summarizePlatformTargets,
+} from "./targets.mjs";
+import { collectRepoGitDiff, getGitStatusForBoard } from "./git-status.mjs";
+import { collectLiveRosterSnapshot } from "./roster.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -142,27 +152,41 @@ function toWslShellPath(p) {
   return p;
 }
 
-export function classifyTaskRoot(rootPath, sourceHint) {
+export function classifyTaskRoot(rootPath, sourceHint, targetMeta = null) {
   if (!rootPath) {
     return { origin_kind: "unknown", origin_label: "미지정", wsl_distro: null };
   }
   const key = normalizeRootKey(rootPath);
+  const vmKey = process.env.HARNESS_VM_ROOT ? normalizeRootKey(process.env.HARNESS_VM_ROOT) : "";
   const windowsKey = process.env.HARNESS_WINDOWS_ROOT ? normalizeRootKey(process.env.HARNESS_WINDOWS_ROOT) : "";
   const fixtureKey = process.env.HARNESS_FIXTURE_ROOT ? normalizeRootKey(process.env.HARNESS_FIXTURE_ROOT) : "";
   const fallbackKey = process.env.HARNESS_FALLBACK_ROOT ? normalizeRootKey(process.env.HARNESS_FALLBACK_ROOT) : "";
   const wslMatch = String(rootPath).match(/^\\\\wsl(?:\.localhost|\$)\\([^\\]+)\\/i);
   const distro = wslMatch ? wslMatch[1] : null;
+  const uncServerMatch = !distro ? String(rootPath).match(/^\\\\([^\\]+)\\([^\\]+)/) : null;
   const isFixturePath =
     sourceHint === "fixture" ||
+    targetMeta?.target_kind === "fixture" ||
     (fixtureKey && key === fixtureKey) ||
     /[\\/]tests[\\/]fixtures[\\/]/i.test(rootPath);
   const isDemoPath =
     sourceHint === "fallback" ||
+    targetMeta?.target_kind === "fallback" ||
     (fallbackKey && key === fallbackKey) ||
     /[\\/]demo_task(?:[\\/]|$)/i.test(rootPath);
-  const isWindowsLocal =
+  const isExplicitWindows =
     sourceHint === "windows" ||
-    (windowsKey && key === windowsKey) ||
+    targetMeta?.target_kind === "windows" ||
+    (windowsKey && (key === windowsKey || key.startsWith(`${windowsKey}${path.sep}`)));
+  const isLinuxVm =
+    !isExplicitWindows &&
+    (sourceHint === "linux_vm" ||
+      targetMeta?.target_kind === "linux_vm" ||
+      (vmKey && (key === vmKey || key.startsWith(`${vmKey}${path.sep}`))) ||
+      Boolean(uncServerMatch) ||
+      (process.platform !== "win32" && /^\//.test(String(rootPath))));
+  const isWindowsLocal =
+    isExplicitWindows ||
     /^[a-z]:[\\/]/i.test(String(rootPath));
 
   if (distro) {
@@ -193,10 +217,25 @@ export function classifyTaskRoot(rootPath, sourceHint) {
       wsl_distro: null,
     };
   }
+  if (isLinuxVm) {
+    const label = targetMeta?.target_label
+      ? `Linux VM · ${targetMeta.target_label}`
+      : uncServerMatch
+        ? `Dev Server (${uncServerMatch[1]})`
+        : "Linux VM / Dev Server";
+    return {
+      origin_kind: "linux_vm_live",
+      origin_label: label,
+      wsl_distro: null,
+    };
+  }
   if (isWindowsLocal) {
+    const label = targetMeta?.target_label && targetMeta.target_kind === "windows"
+      ? `Windows · ${targetMeta.target_label}`
+      : "Windows Local";
     return {
       origin_kind: "windows_local",
-      origin_label: "Windows Local",
+      origin_label: label,
       wsl_distro: null,
     };
   }
@@ -207,15 +246,42 @@ export function classifyTaskRoot(rootPath, sourceHint) {
   };
 }
 
-export function getCandidateRoots(explicitRoot) {
-  const candidates = [
-    { root: process.env.HARNESS_TASK_ROOT, source: "workspace" },
-    { root: process.env.HARNESS_WINDOWS_ROOT, source: "windows" },
-    { root: process.env.HARNESS_PRODUCT_ROOT, source: "product" },
-    { root: process.env.HARNESS_FALLBACK_ROOT, source: "fallback" },
-    { root: process.env.HARNESS_FIXTURE_ROOT, source: "fixture" },
-    { root: explicitRoot, source: "explicit" },
-  ];
+export function getCandidateRoots(explicitRoot, targetId = undefined) {
+  const activeTargetId =
+    typeof targetId === "string" && targetId.trim() && targetId.trim() !== "all"
+      ? targetId.trim()
+      : null;
+
+  const configuredTargets = loadPlatformTargets(process.env);
+  const selectedTargets = activeTargetId
+    ? configuredTargets.filter((t) => t.id === activeTargetId)
+    : configuredTargets.filter((t) => t.enabled !== false);
+
+  const candidates = [];
+  for (const t of selectedTargets) {
+    for (const exp of expandTargetWorkspaceRoots(t)) {
+      candidates.push(exp);
+    }
+  }
+
+  if (!activeTargetId) {
+    for (const c of [
+      { root: process.env.HARNESS_VM_ROOT, source: "linux_vm" },
+      { root: process.env.HARNESS_WSL_ROOT, source: "wsl2" },
+      { root: process.env.HARNESS_TASK_ROOT, source: "workspace" },
+      { root: process.env.HARNESS_WINDOWS_ROOT, source: "windows" },
+      { root: process.env.HARNESS_PRODUCT_ROOT, source: "product" },
+      { root: process.env.HARNESS_FALLBACK_ROOT, source: "fallback" },
+      { root: process.env.HARNESS_FIXTURE_ROOT, source: "fixture" },
+    ]) {
+      if (c.root) candidates.push(c);
+    }
+  }
+
+  if (explicitRoot && typeof explicitRoot === "string" && explicitRoot.trim()) {
+    candidates.push({ root: explicitRoot.trim(), source: "explicit" });
+  }
+
   const seen = new Set();
   const out = [];
   for (const c of candidates) {
@@ -224,15 +290,24 @@ export function getCandidateRoots(explicitRoot) {
     const key = normalizeRootKey(resolved);
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ root: resolved, source: c.source });
+    out.push({
+      root: resolved,
+      source: c.source,
+      target_id: c.target_id || null,
+      target_label: c.target_label || null,
+      target_kind: c.target_kind || null,
+    });
   }
   return out;
 }
 
-function discoverTasks(explicitRoot) {
-  const roots = getCandidateRoots(explicitRoot);
+function discoverTasks(explicitRoot, targetId = undefined) {
+  const roots = getCandidateRoots(explicitRoot, targetId);
+  const forceRetry = Boolean(targetId && targetId !== "all");
   const discovered = [];
-  for (const { root, source } of roots) {
+  for (const cand of roots) {
+    const { root, source } = cand;
+    if (isRemotePathOffline(root, { forceRetry })) continue;
     const tasksDir = path.join(root, ".agents", ".tasks");
     if (!fs.existsSync(tasksDir)) continue;
     let entries = [];
@@ -241,7 +316,7 @@ function discoverTasks(explicitRoot) {
     } catch {
       continue;
     }
-    const origin = classifyTaskRoot(root, source);
+    const origin = classifyTaskRoot(root, source, cand);
     const rootTasks = [];
     for (const ent of entries) {
       if (!ent.isDirectory()) continue;
@@ -256,6 +331,9 @@ function discoverTasks(explicitRoot) {
           task_status: String(st.task_status || "unknown"),
           updated_at: String(st.updated_at || ""),
           source,
+          target_id: cand.target_id || null,
+          target_kind: cand.target_kind || null,
+          target_label: cand.target_label || null,
           origin_kind: origin.origin_kind,
           origin_label: origin.origin_label,
         })
@@ -275,25 +353,29 @@ function discoverTasks(explicitRoot) {
 export function resolveTargetTask(args) {
   const explicitRoot = typeof args?.task_root === "string" && args.task_root.trim() ? args.task_root.trim() : undefined;
   const explicitTaskId = typeof args?.task_id === "string" && args.task_id.trim() ? args.task_id.trim() : undefined;
+  const explicitTargetId =
+    typeof args?.target_id === "string" && args.target_id.trim() && args.target_id.trim() !== "all"
+      ? args.target_id.trim()
+      : undefined;
 
   if (explicitTaskId && !SAFE_ID_RE.test(explicitTaskId)) {
     throw new Error(`Invalid task_id: ${explicitTaskId}`);
   }
 
-  const available = discoverTasks(explicitRoot);
+  const available = discoverTasks(explicitRoot, explicitTargetId);
 
   if (explicitRoot && explicitTaskId) {
     const resolvedRoot = path.resolve(explicitRoot);
     const taskDir = path.join(resolvedRoot, ".agents", ".tasks", explicitTaskId);
     if (fs.existsSync(path.join(taskDir, "status.yml"))) {
-      return { taskRoot: resolvedRoot, taskId: explicitTaskId, available };
+      return { taskRoot: resolvedRoot, taskId: explicitTaskId, targetId: explicitTargetId || "all", available };
     }
   }
 
   if (explicitTaskId) {
     const match = available.find((t) => t.task_id === explicitTaskId);
     if (match) {
-      return { taskRoot: match.task_root, taskId: match.task_id, available };
+      return { taskRoot: match.task_root, taskId: match.task_id, targetId: explicitTargetId || "all", available };
     }
   }
 
@@ -301,15 +383,15 @@ export function resolveTargetTask(args) {
     const key = normalizeRootKey(explicitRoot);
     const match = available.find((t) => normalizeRootKey(t.task_root) === key);
     if (match) {
-      return { taskRoot: match.task_root, taskId: match.task_id, available };
+      return { taskRoot: match.task_root, taskId: match.task_id, targetId: explicitTargetId || "all", available };
     }
   }
 
   if (available.length > 0) {
-    return { taskRoot: available[0].task_root, taskId: available[0].task_id, available };
+    return { taskRoot: available[0].task_root, taskId: available[0].task_id, targetId: explicitTargetId || "all", available };
   }
 
-  return { taskRoot: null, taskId: null, available };
+  return { taskRoot: null, taskId: null, targetId: explicitTargetId || "all", available };
 }
 
 function computeDivergences(declaredItems, observedItems) {
@@ -368,21 +450,128 @@ function computeDivergences(declaredItems, observedItems) {
   return divergences;
 }
 
+function collectPmoConfigDirsForGit(env = process.env) {
+  const dirs = [];
+  const seen = new Set();
+  const add = (p) => {
+    if (!p || typeof p !== "string" || !p.trim()) return;
+    const key = normalizeRootKey(p.trim());
+    if (seen.has(key)) return;
+    seen.add(key);
+    dirs.push(p.trim());
+  };
+  for (const t of loadPlatformTargets(env)) {
+    if (t.enabled !== false && t.pmo_config_dir) add(t.pmo_config_dir);
+  }
+  add(env.HARNESS_WINDOWS_CONFIG_DIR);
+  add(env.HARNESS_VM_CONFIG_DIR);
+  add(env.HARNESS_WSL_CONFIG_DIR);
+  add(path.join(os.homedir(), ".config", "ai-harness"));
+  return dirs;
+}
+
+function resolveDefaultGitRepoRoot(preferredRoot = null, env = process.env) {
+  const isFixtureLike = (p) => /[\\/](?:tests[\\/]fixtures|demo_task)(?:[\\/]|$)/i.test(String(p || ""));
+  const candidates = [];
+  if (preferredRoot && typeof preferredRoot === "string" && preferredRoot.trim() && !isFixtureLike(preferredRoot)) {
+    candidates.push(preferredRoot.trim());
+  }
+  for (const t of loadPlatformTargets(env)) {
+    if (t.enabled !== false && t.kind !== "fixture" && t.kind !== "fallback" && !isFixtureLike(t.root)) {
+      candidates.push(t.root);
+    }
+  }
+  if (env.HARNESS_PRODUCT_ROOT && !isFixtureLike(env.HARNESS_PRODUCT_ROOT)) candidates.push(env.HARNESS_PRODUCT_ROOT);
+  if (env.HARNESS_VM_ROOT && !isFixtureLike(env.HARNESS_VM_ROOT)) candidates.push(env.HARNESS_VM_ROOT);
+  if (env.HARNESS_WINDOWS_ROOT && !isFixtureLike(env.HARNESS_WINDOWS_ROOT)) candidates.push(env.HARNESS_WINDOWS_ROOT);
+
+  for (const c of candidates) {
+    if (!c || isRemotePathOffline(c)) continue;
+    try {
+      if (fs.existsSync(path.join(path.resolve(c), ".git"))) {
+        return path.resolve(c);
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return candidates[0] ? path.resolve(candidates[0]) : null;
+}
+
+function normalizeCrossOsRepoRoot(explicitRoot, allowedRoots) {
+  if (!explicitRoot) return null;
+  if (process.platform === "win32" && explicitRoot.startsWith("/") && !explicitRoot.startsWith("//")) {
+    const parts = explicitRoot.replace(/\/+$/, "").split("/").filter(Boolean);
+    const base = (parts[parts.length - 1] || "").toLowerCase();
+    if (base && Array.isArray(allowedRoots)) {
+      const matched = allowedRoots.find((r) => path.basename(String(r)).toLowerCase() === base);
+      if (matched) return path.resolve(matched);
+    }
+  }
+  return explicitRoot;
+}
+
+export function readBoardGitStatus({ repo_root = undefined, force = false } = {}) {
+  const allowedRoots = computeAllowedVillageRoots();
+  const explicitRaw = typeof repo_root === "string" && repo_root.trim() ? repo_root.trim() : null;
+  const explicit = normalizeCrossOsRepoRoot(explicitRaw, allowedRoots);
+  const targetRepoRoot = explicit || resolveDefaultGitRepoRoot(null, process.env);
+  return getGitStatusForBoard(targetRepoRoot, {
+    force: Boolean(force),
+    pmoConfigDirs: collectPmoConfigDirsForGit(process.env),
+    allowedRoots,
+  });
+}
+
+export function readBoardGitDiff({ repo_root = undefined, repo_name = ". (super)", max_bytes = 48000 } = {}) {
+  const allowedRoots = computeAllowedVillageRoots();
+  const explicitRaw = typeof repo_root === "string" && repo_root.trim() ? repo_root.trim() : null;
+  const explicit = normalizeCrossOsRepoRoot(explicitRaw, allowedRoots);
+  const targetRepoRoot = explicit || resolveDefaultGitRepoRoot(null, process.env);
+  return collectRepoGitDiff(targetRepoRoot, repo_name, {
+    allowedRoots,
+    maxBytes: max_bytes,
+  });
+}
+
+export function readBoardLiveRoster({ repo_root = undefined } = {}) {
+  const allowedRoots = computeAllowedVillageRoots();
+  const explicitRaw = typeof repo_root === "string" && repo_root.trim() ? repo_root.trim() : null;
+  const explicit = normalizeCrossOsRepoRoot(explicitRaw, allowedRoots);
+  const targetRepoRoot = explicit || resolveDefaultGitRepoRoot(null, process.env);
+  return collectLiveRosterSnapshot(targetRepoRoot, { allowedRoots });
+}
+
 export function collectTaskSnapshot(taskRoot, taskId, availableTasks, options = {}) {
   const now = new Date();
   const generatedAt = now.toISOString().replace(/\.\d{3}Z$/, "Z");
   const conversationId = typeof options?.conversationId === "string" ? options.conversationId : undefined;
+  const activeTargetId = typeof options?.targetId === "string" && options.targetId.trim() ? options.targetId.trim() : "all";
+  const allTasksForTargetCounts = activeTargetId === "all" ? availableTasks : discoverTasks(undefined, undefined);
+  const platformTargets = summarizePlatformTargets(allTasksForTargetCounts, process.env, activeTargetId);
   if (!taskRoot || !taskId) {
     const topMandatory = buildTopMandatory({ boards: [], conversationId, now });
-    const villageBundle = buildVillageSnapshot({ availableTasks, topMandatory, now });
+    const gitRepoRoot = resolveDefaultGitRepoRoot(null, process.env);
+    const gitStatus = gitRepoRoot
+      ? readBoardGitStatus({ repo_root: gitRepoRoot, force: false })
+      : null;
+    const liveRoster = collectLiveRosterSnapshot(gitRepoRoot, {
+      allowedRoots: computeAllowedVillageRoots(),
+      now,
+    });
+    const villageBundle = buildVillageSnapshot({ availableTasks, topMandatory, gitStatus, liveRoster, now });
     return {
       generated_at: generatedAt,
       top_mandatory: topMandatory,
       task_root: null,
       task_id: null,
+      active_target_id: activeTargetId,
+      platform_targets: platformTargets,
       available_tasks: availableTasks,
       work_queue: villageBundle.work_queue,
       village: villageBundle.village,
+      git_status: gitStatus,
+      live_roster: liveRoster,
       task_request: {},
       status: {},
       boards: [],
@@ -520,21 +709,33 @@ export function collectTaskSnapshot(taskRoot, taskId, availableTasks, options = 
   const matchedEntry = availableTasks.find(
     (t) => normalizeRootKey(t.task_root) === normalizeRootKey(taskRoot) && t.task_id === taskId
   );
-  const origin = classifyTaskRoot(taskRoot, matchedEntry?.source);
+  const origin = classifyTaskRoot(taskRoot, matchedEntry?.source, matchedEntry || null);
   const topMandatory = buildTopMandatory({ boards, conversationId, now });
-  const villageBundle = buildVillageSnapshot({ availableTasks, topMandatory, now });
+  const gitRepoRoot = resolveDefaultGitRepoRoot(taskRoot, process.env);
+  const gitStatus = gitRepoRoot
+    ? readBoardGitStatus({ repo_root: gitRepoRoot, force: false })
+    : null;
+  const liveRoster = collectLiveRosterSnapshot(gitRepoRoot, {
+    allowedRoots: computeAllowedVillageRoots(),
+    now,
+  });
+  const villageBundle = buildVillageSnapshot({ availableTasks, topMandatory, gitStatus, liveRoster, now });
 
   return {
     generated_at: generatedAt,
     top_mandatory: topMandatory,
     task_root: taskRoot,
     task_id: taskId,
+    active_target_id: activeTargetId,
+    platform_targets: platformTargets,
     origin_kind: origin.origin_kind,
     origin_label: origin.origin_label,
     wsl_distro: origin.wsl_distro,
     available_tasks: availableTasks,
     work_queue: villageBundle.work_queue,
     village: villageBundle.village,
+    git_status: gitStatus,
+    live_roster: liveRoster,
     task_request: reqDoc,
     status: statusDoc,
     boards,
@@ -625,6 +826,7 @@ export function collectTopMandatoryFast(args = {}) {
 const SubmitPmCommandSchema = z.object({
   task_root: z.string().optional(),
   task_id: z.string().regex(SAFE_ID_RE, "Invalid task_id").optional(),
+  command_id: z.string().regex(SAFE_ID_RE, "Invalid command_id").optional(),
   action: z.enum(["handover", "approve_rerun", "abort_task"]),
   target_assignment_id: z.string().regex(SAFE_ID_RE, "Invalid assignment_id").optional(),
   target_step_id: z.string().regex(SAFE_ID_RE, "Invalid step_id").optional(),
@@ -632,33 +834,191 @@ const SubmitPmCommandSchema = z.object({
   sender_id: z.string().trim().min(1).max(120).optional(),
   reason: z.string().max(400).optional(),
   dry_run: z.boolean().optional().default(true),
+  submit_mode: z.enum(["auto", "inbox_only", "pmo_cli"]).optional().default("auto"),
+  no_tick: z.boolean().optional().default(true),
 });
+
+const PMO_OUTCOME_EXIT_MAP = Object.freeze({
+  accepted: 0,
+  published_only: 0,
+  dry_run_preview: 0,
+  rejected: 1,
+  duplicate_ignored: 1,
+  runtime_error: 1,
+  validation_error: 2,
+  conflict_refused: 3,
+});
+
+export function exitCodeToHttpStatus(exitCode) {
+  if (exitCode === 0) return 200;
+  if (exitCode === 2) return 400;
+  if (exitCode === 3) return 409;
+  return 422;
+}
+
+/**
+ * Normalize a `pmo.py submit` / `handover` JSON output + exit code (0/1/2/3)
+ * into the canonical HRN-REQ-041 8-key contract.
+ */
+export function parsePmoCliSubmitOutput(stdoutText, rawExitCode, fallbackMeta = {}) {
+  const exitCode = [0, 1, 2, 3].includes(Number(rawExitCode)) ? Number(rawExitCode) : 1;
+  const fallbackOutcome =
+    exitCode === 0
+      ? "accepted"
+      : exitCode === 2
+        ? "validation_error"
+        : exitCode === 3
+          ? "conflict_refused"
+          : "runtime_error";
+
+  let parsed = null;
+  const trimmed = String(stdoutText || "").trim();
+  if (trimmed) {
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      // Try last JSON object line in case non-JSON preamble appeared
+      const lines = trimmed.split(/\r?\n/).reverse();
+      for (const ln of lines) {
+        if (ln.trim().startsWith("{")) {
+          try {
+            parsed = JSON.parse(ln.trim());
+            break;
+          } catch {
+            // continue
+          }
+        }
+      }
+    }
+  }
+
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return {
+      ok: false,
+      command_outcome: exitCode === 0 ? "runtime_error" : fallbackOutcome,
+      command_id: fallbackMeta.command_id ?? null,
+      published_path: null,
+      reason: fallbackMeta.stderr || "pmo.py submit returned non-JSON output",
+      warnings: [],
+      lease_epoch: fallbackMeta.lease_epoch ?? null,
+      dispatched: false,
+      exit_code: exitCode === 0 ? 1 : exitCode,
+    };
+  }
+
+  const outcome =
+    typeof parsed.command_outcome === "string" && parsed.command_outcome in PMO_OUTCOME_EXIT_MAP
+      ? parsed.command_outcome
+      : fallbackOutcome;
+  const normalizedExit =
+    exitCode !== 0 ? exitCode : PMO_OUTCOME_EXIT_MAP[outcome] ?? 0;
+
+  return {
+    ok: Boolean(parsed.ok) && normalizedExit === 0,
+    command_outcome: outcome,
+    command_id: parsed.command_id ?? fallbackMeta.command_id ?? null,
+    published_path: parsed.published_path ?? null,
+    reason: parsed.reason ?? null,
+    warnings: Array.isArray(parsed.warnings) ? parsed.warnings.map((w) => String(w)) : [],
+    lease_epoch:
+      parsed.lease_epoch !== undefined && parsed.lease_epoch !== null
+        ? Number(parsed.lease_epoch)
+        : fallbackMeta.lease_epoch ?? null,
+    dispatched: Boolean(parsed.dispatched),
+    exit_code: normalizedExit,
+  };
+}
+
+function buildSubmitErrorResponse({
+  command_outcome,
+  exit_code,
+  reason,
+  command_id = null,
+  published_path = null,
+  warnings = [],
+  lease_epoch = null,
+  extras = {},
+}) {
+  const structured = {
+    ok: false,
+    command_outcome,
+    command_id,
+    published_path,
+    reason,
+    warnings,
+    lease_epoch,
+    dispatched: false,
+    exit_code,
+    written: false,
+    ...extras,
+  };
+  return {
+    isError: true,
+    content: [{ type: "text", text: reason || `Command failed (${command_outcome})` }],
+    structuredContent: structured,
+  };
+}
+
+function invokePmoCliBridge({ pmoPyPath, pythonExe, taskRoot, taskId, action, relInboxPath, senderClient, senderId, noTick }) {
+  const args =
+    action === "handover"
+      ? [
+          pmoPyPath,
+          "handover",
+          "--task-root",
+          taskRoot,
+          "--task-id",
+          taskId,
+          "--holder-client",
+          senderClient,
+          "--holder-session-id",
+          senderId,
+        ]
+      : [
+          pmoPyPath,
+          "submit",
+          "--task-root",
+          taskRoot,
+          "--task-id",
+          taskId,
+          "--command-file",
+          relInboxPath,
+          ...(noTick ? ["--no-tick"] : []),
+        ];
+
+  const res = spawnSync(pythonExe, args, {
+    encoding: "utf8",
+    timeout: 20000,
+    windowsHide: true,
+  });
+
+  if (res.error) {
+    return parsePmoCliSubmitOutput("", 1, {
+      stderr: `pmo.py execution error: ${res.error.message}`,
+    });
+  }
+  return parsePmoCliSubmitOutput(res.stdout, res.status, {
+    stderr: (res.stderr || "").trim() || null,
+  });
+}
 
 export function handleSubmitPmCommand(rawArgs) {
   const parsed = SubmitPmCommandSchema.safeParse(rawArgs || {});
   if (!parsed.success) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `Validation failed: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
-        },
-      ],
-    };
+    return buildSubmitErrorResponse({
+      command_outcome: "validation_error",
+      exit_code: 2,
+      reason: `Validation failed: ${parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+    });
   }
 
   const input = parsed.data;
   if (input.action === "approve_rerun" && (!input.target_assignment_id || !input.target_step_id)) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: "approve_rerun requires both target_assignment_id and target_step_id.",
-        },
-      ],
-    };
+    return buildSubmitErrorResponse({
+      command_outcome: "validation_error",
+      exit_code: 2,
+      reason: "approve_rerun requires both target_assignment_id and target_step_id.",
+    });
   }
 
   const resolved = resolveTargetTask({
@@ -666,20 +1026,22 @@ export function handleSubmitPmCommand(rawArgs) {
     task_id: input.task_id,
   });
   if (!resolved.taskRoot || !resolved.taskId) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: "Target task could not be resolved." }],
-    };
+    return buildSubmitErrorResponse({
+      command_outcome: "validation_error",
+      exit_code: 2,
+      reason: "Target task could not be resolved.",
+    });
   }
 
   const taskDir = path.join(resolved.taskRoot, ".agents", ".tasks", resolved.taskId);
   const statusPath = path.join(taskDir, "status.yml");
   const statusDoc = loadYamlOptional(statusPath);
   if (!statusDoc) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: `status.yml not found: ${statusPath}` }],
-    };
+    return buildSubmitErrorResponse({
+      command_outcome: "validation_error",
+      exit_code: 2,
+      reason: `status.yml not found: ${statusPath}`,
+    });
   }
 
   const now = new Date();
@@ -687,7 +1049,7 @@ export function handleSubmitPmCommand(rawArgs) {
   const tsCompact = createdAt.replace(/[-:]/g, "");
   const randId = crypto.randomBytes(2).toString("hex");
   const actionSlug = input.action.replace(/_/g, "-");
-  const commandId = `CMD-${tsCompact}-${actionSlug}-${randId}`;
+  const commandId = input.command_id || `CMD-${tsCompact}-${actionSlug}-${randId}`;
 
   const lease = statusDoc.pm_lease || {};
   const senderClient = input.sender_client || lease.holder_client || "antigravity";
@@ -731,17 +1093,28 @@ export function handleSubmitPmCommand(rawArgs) {
   const yamlText = `${headerLines.join("\n")}\n${yamlBody}`;
 
   const inboxDir = path.join(taskDir, "inbox");
+  const processedInboxPath = path.join(inboxDir, "processed", `${commandId}.yml`);
   const targetPath = path.join(inboxDir, `${commandId}.yml`);
   const relInboxPath = `inbox/${commandId}.yml`;
   const shellRoot = toWslShellPath(resolved.taskRoot);
-  const pmoCliHint = `bash scripts/pmo.sh submit --task-root "${shellRoot}" --task-id "${resolved.taskId}" --command-file "${relInboxPath}"`;
+  const pmoCliHint =
+    input.action === "handover"
+      ? `python3 scripts/pmo.py handover --task-root "${shellRoot}" --task-id "${resolved.taskId}" --holder-client "${senderClient}" --holder-session-id "${senderId}"`
+      : `python3 scripts/pmo.py submit --task-root "${shellRoot}" --task-id "${resolved.taskId}" --command-file "${relInboxPath}"`;
 
   if (input.dry_run) {
     const structured = {
       ok: true,
+      command_outcome: "dry_run_preview",
+      command_id: commandId,
+      published_path: null,
+      reason: "dry_run=true (no disk mutation)",
+      warnings: [],
+      lease_epoch: leaseEpoch,
+      dispatched: false,
+      exit_code: 0,
       dry_run: true,
       written: false,
-      command_id: commandId,
       task_root: resolved.taskRoot,
       task_id: resolved.taskId,
       action: input.action,
@@ -755,22 +1128,114 @@ export function handleSubmitPmCommand(rawArgs) {
     };
   }
 
-  fs.mkdirSync(inboxDir, { recursive: true });
-  if (fs.existsSync(targetPath)) {
+  // Conflict check (HRN-REQ-041 exit code 3: conflict_refused)
+  const processedIds = Array.isArray(statusDoc.processed_command_ids)
+    ? statusDoc.processed_command_ids.map((x) => String(x))
+    : [];
+  if (fs.existsSync(targetPath) || fs.existsSync(processedInboxPath) || processedIds.includes(commandId)) {
+    return buildSubmitErrorResponse({
+      command_outcome: "conflict_refused",
+      exit_code: 3,
+      command_id: commandId,
+      lease_epoch: leaseEpoch,
+      reason: `Refusing to overwrite or duplicate existing command_id: ${commandId}`,
+      extras: {
+        dry_run: false,
+        task_root: resolved.taskRoot,
+        task_id: resolved.taskId,
+        action: input.action,
+        target_path: targetPath,
+        pmo_cli_hint: pmoCliHint,
+      },
+    });
+  }
+
+  // Optional direct `pmo.py submit` / `handover` invocation when explicitly configured
+  const explicitPmoPy = process.env.HARNESS_PMO_PY ? path.resolve(process.env.HARNESS_PMO_PY) : null;
+  const usePmoCli =
+    (input.submit_mode === "pmo_cli" || process.env.HARNESS_USE_PMO_CLI === "1") &&
+    explicitPmoPy &&
+    fs.existsSync(explicitPmoPy);
+
+  if (usePmoCli) {
+    if (input.action !== "handover") {
+      fs.mkdirSync(inboxDir, { recursive: true });
+      fs.writeFileSync(targetPath, yamlText, { encoding: "utf8", flag: "wx" });
+    }
+    const pythonExe = process.env.HARNESS_PYTHON_EXE || (process.platform === "win32" ? "python" : "python3");
+    const cliResult = invokePmoCliBridge({
+      pmoPyPath: explicitPmoPy,
+      pythonExe,
+      taskRoot: resolved.taskRoot,
+      taskId: resolved.taskId,
+      action: input.action,
+      relInboxPath,
+      senderClient,
+      senderId,
+      noTick: input.no_tick,
+    });
+    const structured = {
+      ...cliResult,
+      dry_run: false,
+      written: cliResult.ok || Boolean(cliResult.published_path),
+      task_root: resolved.taskRoot,
+      task_id: resolved.taskId,
+      action: input.action,
+      target_path: cliResult.published_path || targetPath,
+      target_file_uri: toSafeFileUri(cliResult.published_path || targetPath),
+      yaml_preview: yamlText,
+      pmo_cli_hint: pmoCliHint,
+    };
+    if (!cliResult.ok) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: cliResult.reason || `pmo.py failed (${cliResult.command_outcome}, exit=${cliResult.exit_code})` }],
+        structuredContent: structured,
+      };
+    }
     return {
-      isError: true,
-      content: [{ type: "text", text: `Refusing to overwrite existing inbox command: ${targetPath}` }],
+      content: [{ type: "text", text: `pmo.py ${cliResult.command_outcome}: ${cliResult.command_id || commandId} (exit=0)` }],
+      structuredContent: structured,
     };
   }
 
-  // Exclusive create ('wx') guarantees append-only non-overwrite even under races.
-  fs.writeFileSync(targetPath, yamlText, { encoding: "utf8", flag: "wx" });
+  fs.mkdirSync(inboxDir, { recursive: true });
+  try {
+    // Exclusive create ('wx') guarantees append-only non-overwrite even under races.
+    fs.writeFileSync(targetPath, yamlText, { encoding: "utf8", flag: "wx" });
+  } catch (err) {
+    if (err && err.code === "EEXIST") {
+      return buildSubmitErrorResponse({
+        command_outcome: "conflict_refused",
+        exit_code: 3,
+        command_id: commandId,
+        lease_epoch: leaseEpoch,
+        reason: `Concurrent conflict refusing to overwrite existing inbox command: ${targetPath}`,
+        extras: { dry_run: false, task_root: resolved.taskRoot, task_id: resolved.taskId, action: input.action, target_path: targetPath, pmo_cli_hint: pmoCliHint },
+      });
+    }
+    return buildSubmitErrorResponse({
+      command_outcome: "runtime_error",
+      exit_code: 1,
+      command_id: commandId,
+      lease_epoch: leaseEpoch,
+      reason: `Failed to write inbox command: ${err instanceof Error ? err.message : String(err)}`,
+      extras: { dry_run: false, task_root: resolved.taskRoot, task_id: resolved.taskId, action: input.action, target_path: targetPath, pmo_cli_hint: pmoCliHint },
+    });
+  }
 
   const structured = {
     ok: true,
+    command_outcome: "published_only",
+    command_id: commandId,
+    published_path: targetPath,
+    reason: "Append-only inbox command published for PMO consumption",
+    warnings: [],
+    lease_epoch: leaseEpoch,
+    dispatched: false,
+    exit_code: 0,
     dry_run: false,
     written: true,
-    command_id: commandId,
     task_root: resolved.taskRoot,
     task_id: resolved.taskId,
     action: input.action,
@@ -780,7 +1245,7 @@ export function handleSubmitPmCommand(rawArgs) {
     pmo_cli_hint: pmoCliHint,
   };
   return {
-    content: [{ type: "text", text: `Wrote inbox command ${commandId} to ${targetPath}` }],
+    content: [{ type: "text", text: `Published inbox command ${commandId} (${structured.command_outcome}, exit=0)` }],
     structuredContent: structured,
   };
 }
@@ -863,6 +1328,10 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
             type: "string",
             description: "Optional task ID (e.g. HRN-20261206-001)",
           },
+          target_id: {
+            type: "string",
+            description: "Optional configured platform target ID (e.g. linux-vm-dev, windows-work, wsl2-ubuntu, or 'all')",
+          },
           conversation_id: {
             type: "string",
             description: "Optional Antigravity conversation ID for PM session health check",
@@ -915,6 +1384,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           task_root: { type: "string" },
           task_id: { type: "string" },
+          target_id: { type: "string" },
           conversation_id: { type: "string" },
         },
         additionalProperties: false,
@@ -935,6 +1405,7 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         properties: {
           task_root: { type: "string" },
           task_id: { type: "string" },
+          command_id: { type: "string" },
           action: {
             type: "string",
             enum: ["handover", "approve_rerun", "abort_task"],
@@ -948,6 +1419,11 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
           sender_id: { type: "string" },
           reason: { type: "string" },
           dry_run: { type: "boolean" },
+          submit_mode: {
+            type: "string",
+            enum: ["auto", "inbox_only", "pmo_cli"],
+          },
+          no_tick: { type: "boolean" },
         },
         required: ["action"],
         additionalProperties: false,
@@ -980,6 +1456,56 @@ server.setRequestHandler(ListToolsRequestSchema, async () => ({
         },
       },
     },
+    {
+      name: "app_read_git_status",
+      title: "리포지토리 Git 상태 읽기 (읽기 전용 · 커밋 자동 갱신)",
+      description:
+        "App-only read-only tool to inspect live git status across super repository and submodules on demand, or return commit-triggered / PMO-published cached git status.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          repo_root: {
+            type: "string",
+            description: "Optional workspace repository root path (must be inside an allowed root)",
+          },
+          force: {
+            type: "boolean",
+            description: "If true, immediately execute fresh read-only git status instead of returning cached snapshot",
+          },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
+    {
+      name: "app_read_git_diff",
+      title: "리포지토리 인라인 git diff 읽기 (읽기 전용)",
+      description:
+        "App-only read-only tool to inspect staged and unstaged unified git diff for the super repository or a registered .gitmodules submodule with path-traversal protection and secret redaction.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          repo_root: {
+            type: "string",
+            description: "Optional workspace repository root path (must be inside an allowed root)",
+          },
+          repo_name: {
+            type: "string",
+            description: "Target repository name ('. (super)' for super repo, or a submodule path listed in .gitmodules)",
+          },
+        },
+        additionalProperties: false,
+      },
+      _meta: {
+        ui: {
+          visibility: ["app"],
+        },
+      },
+    },
   ],
 }));
 
@@ -1001,7 +1527,7 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
         resolved.taskRoot,
         resolved.taskId,
         resolved.available,
-        { conversationId: args?.conversation_id }
+        { conversationId: args?.conversation_id, targetId: resolved.targetId }
       );
       return {
         content: [{ type: "text", text: summarizeSnapshot(snapshot) }],
@@ -1026,6 +1552,45 @@ server.setRequestHandler(CallToolRequestSchema, async (request) => {
       return {
         content: [{ type: "text", text: `Read preview: ${preview.name} (${preview.size_bytes}B)` }],
         structuredContent: preview,
+      };
+    }
+
+    if (name === "app_read_git_status") {
+      const repoRoot = typeof args?.repo_root === "string" ? args.repo_root : undefined;
+      const force = Boolean(args?.force);
+      const gitStatus = readBoardGitStatus({ repo_root: repoRoot, force });
+      if (!gitStatus?.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: gitStatus?.error || "Git 상태 조회 실패" }],
+          structuredContent: gitStatus,
+        };
+      }
+      return {
+        content: [{ type: "text", text: `Git status (${gitStatus.refresh_trigger || gitStatus.source_mode}): ${gitStatus.overall_summary || gitStatus.repo_root}` }],
+        structuredContent: gitStatus,
+      };
+    }
+
+    if (name === "app_read_git_diff") {
+      const repoRoot = typeof args?.repo_root === "string" ? args.repo_root : undefined;
+      const repoName = typeof args?.repo_name === "string" ? args.repo_name : ". (super)";
+      const diffRes = readBoardGitDiff({ repo_root: repoRoot, repo_name: repoName });
+      if (!diffRes?.ok) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: diffRes?.error || "Git Diff 조회 실패" }],
+          structuredContent: diffRes,
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text",
+            text: `Git diff [${diffRes.repo_name}] (${diffRes.branch}@${diffRes.branch_rev}): ${diffRes.files?.length ?? 0} changed files`,
+          },
+        ],
+        structuredContent: diffRes,
       };
     }
 

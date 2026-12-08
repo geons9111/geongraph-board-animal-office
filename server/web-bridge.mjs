@@ -18,14 +18,24 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   collectTaskSnapshot,
+  exitCodeToHttpStatus,
   handleSubmitPmCommand,
   readAppHtmlFresh,
+  readBoardGitDiff,
+  readBoardGitStatus,
+  readBoardLiveRoster,
   resolveTargetTask,
 } from "./index.mjs";
 import {
   computeAllowedVillageRoots,
   readVillageFileSafe,
 } from "./village.mjs";
+import {
+  deletePlatformTarget,
+  loadPlatformTargets,
+  savePlatformTarget,
+} from "./targets.mjs";
+import { seedGitStatusCache } from "./git-status.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -155,15 +165,149 @@ export function createWebBridgeServer(getActualPort) {
       if (method === "GET" && pathname === "/api/snapshot") {
         const taskRoot = reqUrl.searchParams.get("task_root") || undefined;
         const taskId = reqUrl.searchParams.get("task_id") || undefined;
+        const targetId = reqUrl.searchParams.get("target_id") || undefined;
         const conversationId = reqUrl.searchParams.get("conversation_id") || undefined;
-        const resolved = resolveTargetTask({ task_root: taskRoot, task_id: taskId });
+        const resolved = resolveTargetTask({ task_root: taskRoot, task_id: taskId, target_id: targetId });
         const snapshot = collectTaskSnapshot(
           resolved.taskRoot,
           resolved.taskId,
           resolved.available,
-          { conversationId }
+          { conversationId, targetId: resolved.targetId }
         );
         sendJson(res, 200, snapshot);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/targets") {
+        sendJson(res, 200, {
+          ok: true,
+          targets: loadPlatformTargets(process.env),
+        });
+        return;
+      }
+
+      if (method === "POST" && pathname === "/api/targets") {
+        const hostHdr = req.headers.host;
+        const clientHdr = req.headers["x-geongraph-client"];
+        const originHdr = req.headers.origin;
+
+        if (!isLoopbackHostHeader(hostHdr)) {
+          sendJson(res, 403, { ok: false, error: "Forbidden: Host must be 127.0.0.1 or localhost." });
+          return;
+        }
+        if (String(clientHdr || "").trim() !== "web-bridge") {
+          sendJson(res, 403, { ok: false, error: "Forbidden: Missing required X-GeonGraph-Client: web-bridge header." });
+          return;
+        }
+        if (!isAllowedOriginHeader(originHdr)) {
+          sendJson(res, 403, { ok: false, error: "Forbidden: Cross-origin POST rejected." });
+          return;
+        }
+
+        const body = await readJsonBody(req);
+        if (body && body.op === "delete" && typeof body.id === "string") {
+          const del = deletePlatformTarget(body.id, process.env);
+          sendJson(res, del.ok ? 200 : 400, del);
+          return;
+        }
+        const saved = savePlatformTarget(body, process.env);
+        sendJson(res, saved.ok ? 200 : 400, saved);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/git-status") {
+        const repoRoot = reqUrl.searchParams.get("repo_root") || undefined;
+        const forceParam = reqUrl.searchParams.get("force");
+        const force = forceParam === "1" || forceParam === "true";
+        let result = readBoardGitStatus({ repo_root: repoRoot, force });
+
+        // On Windows SMB shares where Samba vetoes `.git`, transparently ask peer Linux VM board (127.0.0.1:4318) on force=1
+        if (
+          process.platform === "win32" &&
+          force &&
+          (!result?.ok || result?.pmo_snapshot_path) &&
+          !result?.forbidden
+        ) {
+          const peerBase = (process.env.HARNESS_VM_BOARD_URL || "http://127.0.0.1:4318").replace(/\/+$/, "");
+          const isSelf = peerBase.endsWith(`:${getActualPort()}`);
+          if (!isSelf && peerBase.startsWith("http://127.0.0.1:")) {
+            try {
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 8000);
+              const peerResp = await fetch(`${peerBase}/api/git-status?force=1`, { signal: ctrl.signal });
+              clearTimeout(timer);
+              if (peerResp.ok) {
+                const peerJson = await peerResp.json();
+                if (peerJson && peerJson.ok) {
+                  result = peerJson;
+                  if (repoRoot || result.repo_root) {
+                    seedGitStatusCache(repoRoot || result.repo_root, result);
+                  }
+                }
+              }
+            } catch {
+              // Peer VM board unreachable (e.g. VM stopped) -> keep local fallback result without stalling
+            }
+          }
+        }
+
+        if (!result?.ok) {
+          const status = result?.forbidden ? 403 : result?.offline ? 503 : 400;
+          sendJson(res, status, result || { ok: false, error: "Git status unavailable" });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/git-diff") {
+        const repoRoot = reqUrl.searchParams.get("repo_root") || undefined;
+        const repoName = reqUrl.searchParams.get("repo_name") || ". (super)";
+        let result = readBoardGitDiff({ repo_root: repoRoot, repo_name: repoName });
+
+        // On Windows SMB shares where Samba hides `.git`, transparently proxy to peer Linux VM board (127.0.0.1:4318)
+        if (process.platform === "win32" && !result?.ok && !result?.forbidden) {
+          const peerBase = (process.env.HARNESS_VM_BOARD_URL || "http://127.0.0.1:4318").replace(/\/+$/, "");
+          const isSelf = peerBase.endsWith(`:${getActualPort()}`);
+          if (!isSelf && peerBase.startsWith("http://127.0.0.1:")) {
+            try {
+              const ctrl = new AbortController();
+              const timer = setTimeout(() => ctrl.abort(), 6000);
+              const peerQs = new URLSearchParams({ repo_name: repoName });
+              const peerResp = await fetch(`${peerBase}/api/git-diff?${peerQs.toString()}`, {
+                signal: ctrl.signal,
+              });
+              clearTimeout(timer);
+              const peerJson = await peerResp.json().catch(() => null);
+              if (peerResp.ok && peerJson && peerJson.ok) {
+                result = peerJson;
+              } else if (peerResp.status === 403 && peerJson && peerJson.forbidden) {
+                result = peerJson;
+              }
+            } catch {
+              // Peer VM board unreachable -> graceful offline fallback
+            }
+          }
+        }
+
+        if (!result?.ok) {
+          const status = result?.forbidden ? 403 : result?.offline ? 503 : 400;
+          sendJson(res, status, result || { ok: false, error: "Git diff unavailable" });
+          return;
+        }
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "GET" && pathname === "/api/roster") {
+        const repoRoot = reqUrl.searchParams.get("repo_root") || undefined;
+        const roster = readBoardLiveRoster({ repo_root: repoRoot });
+        if (!roster?.ok) {
+          const status = roster?.forbidden ? 403 : 400;
+          sendJson(res, status, roster || { ok: false, error: "Roster unavailable" });
+          return;
+        }
+        sendJson(res, 200, roster);
         return;
       }
 
@@ -199,12 +343,27 @@ export function createWebBridgeServer(getActualPort) {
 
         const body = await readJsonBody(req);
         const result = handleSubmitPmCommand(body);
+        const payload = result.structuredContent || {
+          ok: !result.isError,
+          command_outcome: result.isError ? "runtime_error" : "published_only",
+          command_id: null,
+          published_path: null,
+          reason: null,
+          warnings: [],
+          lease_epoch: null,
+          dispatched: false,
+          exit_code: result.isError ? 1 : 0,
+        };
         if (result.isError) {
-          const errMsg = (result.content || []).map((c) => c.text).filter(Boolean).join(" ") || "Command failed";
-          sendJson(res, 400, { ok: false, error: errMsg });
+          const errMsg =
+            payload.reason ||
+            (result.content || []).map((c) => c.text).filter(Boolean).join(" ") ||
+            "Command failed";
+          const status = exitCodeToHttpStatus(payload.exit_code ?? 2);
+          sendJson(res, status, { ...payload, ok: false, error: errMsg });
           return;
         }
-        sendJson(res, 200, result.structuredContent || { ok: true });
+        sendJson(res, 200, payload);
         return;
       }
 
@@ -245,6 +404,16 @@ if (isDirectEntry) {
   startWebBridge()
     .then(({ url, port }) => {
       console.log(`[geongraph-board:web-bridge] Listening on ${url} (loopback-only, port=${port})`);
+      // Lightweight 5-second zero-subprocess commit watcher: detects any new commit and auto-refreshes git status
+      if (process.env.GEONGRAPH_GIT_WATCH !== "0") {
+        setInterval(() => {
+          try {
+            readBoardGitStatus({ force: false });
+          } catch {
+            // Never crash web-bridge on background commit check
+          }
+        }, 5000).unref();
+      }
     })
     .catch((err) => {
       console.error("[geongraph-board:web-bridge] Fatal startup error:", err);
